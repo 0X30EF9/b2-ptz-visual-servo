@@ -6,4 +6,5 @@ __all__ = [
     "ptz_ros_client",
     "vision",
     "servo",
+    "registry",
 ]
