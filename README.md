@@ -1,89 +1,121 @@
-# Unitree B2 PTZ Visual Servo (SLAM 6DoF Feedforward + Depth-Free RGB Visual Servoing)
+# Generic PTZ Visual Servo (SLAM 6DoF Feedforward + Depth-Free RGB Visual Servoing)
 
-独立研发与实机调试验证仓库，用于解决四足机器狗巡检任务中**导航到位控制精度不足导致高倍光学变焦（10x~25x）拍不到目标**的问题。
+一个**硬件无关、基于标准 ROS2 话题的通用云台视觉伺服框架**，用于解决移动机器人（四足/轮式/履带/无人机地面站）巡检时因底盘运动控制精度不足，导致高倍变焦（10x~25x）相机脱靶的问题。
 
-> **隔离与调试说明**：
-> - 本项目专门存放于本独立 GitHub 仓库，机器狗侧（`/home/unitree/jushi/ptz_visual_servo`）**仅作为独立调试验证目录，不做正式部署**，不注册 systemd 服务，也不修改任何现有导航、能力框架或云台驱动源码。
-> - SLAM 位姿仅通过只读 WebSocket 读取，绝不下发机器狗移动指令，并在任何云台测试动作前强制校验机器狗处于静止/空闲态（`is_arrived == true` 且速度 `<= 0.05`）。
-> - 图像抓取使用 `/hikmicro/get_images`（内存 JPEG），不向生产图片目录写盘，不触发生产上传/同步链路。
-
----
-
-## 一、导航日志定量诊断（2026-12-01 ~ 2026-12-09，n=2024）
-
-完整定量分析已导出至 `captures/nav_log_report.json`（由 `scripts/analyze_nav_log.py` 生成）：
-
-| 误差项 | 全量到达（n=2024） | 正常到达 `dist < 0.5m`（n=1873） | 对高倍拍照的影响 |
-| :--- | :---: | :---: | :--- |
-| 平面位置误差 `pos_err` | 中位 4.2 cm / P90 15.5 cm / P95 151.4 cm | 中位 **4.0 cm** / P90 **9.3 cm** / P95 **12.5 cm** | 3~5 m 距离下引入约 1°~2° 指向偏差 |
-| 航向角误差 `\|yaw_err\|` | 中位 1.09° / P90 3.68° / P95 33.46° | 中位 **0.98°** / P90 **2.88°** / P95 **3.46°** | **主因之一**：直接导致高倍水平脱靶 |
-| 机身横滚 `\|roll\|` | 中位 1.61° / P90 4.73° / Max 17.00° | 中位 **1.56°** / P90 **4.63°** | 机身侧倾导致图像旋转与指向偏移 |
-| 机身俯仰 `\|pitch\|` | 中位 1.55° / P90 4.79° / Max 28.96° | 中位 **1.53°** / P90 **4.69°** | **主因之一**：直接导致高倍垂直脱靶 |
-| 高度差 `\|dz\|` | 中位 5.5 cm / P90 37.5 cm | 中位 **5.3 cm** / P90 **38.2 cm** | 站姿/坡面差异引起垂直指向偏差 |
-
-实测硬件关键特性：
-1. 海康云台 1x 视场角实测为 `54.88° × 32.43°`，2x 为 `31.81° × 18.84°`，10x 垂直半视场角仅 `~1.9°`，而 SDK 绝对定位物理分辨率达 `0.1°`，高倍场景需将到位容差收紧至 `0.15°`。
-2. 海康可见光流左上角有大字日期时间 OSD、右下角有 `Camera 01` 水印，直接做特征匹配会被静止水印劫持单应矩阵；本仓库在 `ptz_visual_servo/vision.py` 中默认启用 OSD 区域掩码。
+- **零深度需求**：纯 RGB 旋转云台 IBVS 天然不需要目标深度，配合 SLAM 6DoF 无深度姿态前馈（以及可选的双视角三角化 3D 目标定位），零新增传感器即可稳定收敛。
+- **标准 ROS2 话题优先（零专有 `.msg/.srv` 依赖）**：默认仅使用 ROS2 内置消息（`sensor_msgs`、`nav_msgs`、`geometry_msgs`、`std_msgs`），不依赖 `cv_bridge`（纯 NumPy 解码，规避 NumPy 2.x ABI 冲突），可即插即用接入任意 ROS2 机器人与云台。
+- **插件化混搭架构**：`PoseProvider` / `ImageProvider` / `PtzActuator` 三层完全解耦，所有厂商 SDK（如海康、宇树 WebSocket、OpenCV RTSP/USB）按需懒加载，可自由混搭。
 
 ---
 
-## 二、核心方案（零新增硬件、无需目标深度、无需上游传点位 ID）
+## 一、系统架构与标准 ROS2 话题接口
 
-### 1. SLAM 6DoF 前馈补偿（`ptz_visual_servo/geometry.py`）
-- **无深度 3D 姿态补偿（`attitude_only`）**：利用实时 6DoF 四元数（`x, y, z, q_x, q_y, q_z, q_w`）直接消除 `yaw + roll + pitch` 偏差，无需知道目标距离。
-- **双视角三角测量（`triangulate_rays`）**：如需同时精确补偿 XYZ 平移误差，示教期只需在两个不同位姿对准同一目标一次，利用两条精准 SLAM 光轴射线求公垂线中点即可获得目标地图 3D 坐标。
+```text
+  [SLAM / Nav2 / Odom]          [RGB Camera / RTSP]          [Any PTZ Gimbal]
+   nav_msgs/Odometry             sensor_msgs/Image            sensor_msgs/JointState
+   geometry_msgs/PoseStamped     sensor_msgs/CompressedImage  geometry_msgs/Vector3
+   PoseWithCovarianceStamped     or OpenCV RTSP/USB           Float64MultiArray / Twist
+            │                             │                            │
+            ▼                             ▼                            ▼
+     ┌───────────────────────────────────────────────────────────────────────┐
+     │                    Pluggable Adapter Layer (factory.py)               │
+     │   PoseProvider          ImageProvider             PtzActuator         │
+     └───────────────────────────────────────────────────────────────────────┘
+                                          │
+                                          ▼
+     ┌───────────────────────────────────────────────────────────────────────┐
+     │  1. Spatial Fingerprint Registry (registry.py)                        │
+     │     (nav_x, nav_y, nav_yaw, pan, tilt, zoom) -> 无需上游传点位 ID      │
+     │  2. SLAM 6DoF Feedforward (geometry.py)                               │
+     │     无深度 3D 姿态补偿 / 经验深度补偿 / 双视角三角化 3D 反解            │
+     │  3. Depth-Free Staged-Zoom RGB IBVS (servo.py + vision.py)            │
+     │     OSD 掩码 + SIFT/AKAZE/ORB + MAGSAC 单应性 + NCC 回退 + Roll 解耦   │
+     └───────────────────────────────────────────────────────────────────────┘
+```
 
-### 2. 纯 RGB 阶梯变焦视觉伺服（`ptz_visual_servo/servo.py` & `vision.py`）
-- 纯旋转 2-DoF 云台的像素偏差到云台转角增量**天然不依赖目标深度**。
-- 采用 `2x → 5x → 10x` 阶梯变焦，结合 **OSD 掩码 + CLAHE + SIFT + USAC_MAGSAC 单应矩阵（带 NCC 模板回退）** 逐级居中升倍，自然吸收光学变焦光轴偏移。
-- 支持两种执行后端：
-  - `angle_ibvs`：实测焦距查找表 + 机身 Roll 解耦 + 自适应增益；
-  - `point_to_image`：直接调用海康原生 3D 定位服务 `/hikmicro/ptz/point_to_image`（`box=0` 时只居中、不改倍率、免焦距标定）。
+### 1. 默认通用 ROS2 节点话题（`scripts/run_ros_node.py`）
 
-### 3. 无点位 ID 场景的「空间指纹点位路由」（`ptz_visual_servo/registry.py`）
-当上游巡检系统仅下发 `(pan_cmd, tilt_cmd, zoom_cmd)` 而不下发点位 ID 时：
-- 结合 SLAM WebSocket `ctrl_info.targetPose` 组成 6D 空间指纹 `(nav_x, nav_y, nav_yaw_deg, pan_cmd, tilt_cmd, zoom_cmd)` 自动近邻查表：
-  - **命中指纹库**：加载该点位真实示教 `ref_slam_pose`（自带地面固有坡度）与多倍率参考图 → 执行 **SLAM 前馈 + 阶梯 RGB 视觉伺服**；
-  - **未命中指纹库**：自动平滑降级为 **免模板 SLAM 6DoF 前馈补偿**（对比 `ctrl_info.targetPose` 与 `pos_info.currentPose`），不报错、不阻塞。
+| 方向 | 默认话题 | 标准消息类型 | 说明 |
+| :--- | :--- | :--- | :--- |
+| 订阅（SLAM 位姿） | `/odom` | `nav_msgs/msg/Odometry`（也支持 `PoseStamped` / `PoseWithCovarianceStamped`） | 提供 6DoF 位姿及速度静止门控 |
+| 订阅（导航目标，可选） | `/goal_pose` | `geometry_msgs/msg/PoseStamped` | 结合云台角构成 6D 空间指纹，支持无点位 ID 查表与免模板前馈 |
+| 订阅（RGB 图像） | `/camera/image_raw/compressed` | `sensor_msgs/msg/CompressedImage`（也支持原始 `sensor_msgs/msg/Image`） | `bgr8`/`rgb8`/`bgra8`/`rgba8`/`mono8` 零 `cv_bridge` 解码 |
+| 订阅（云台反馈） | `/ptz/joint_states` | `sensor_msgs/msg/JointState`（也支持 `Vector3` / `Vector3Stamped`） | 支持 `deg` / `rad` 自动换算及正负号配置 |
+| 发布（云台控制） | `/ptz/cmd_position` | `sensor_msgs/msg/JointState`（也支持 `Vector3` / `Float64MultiArray` / `Twist` 速度闭环） | 位置型或速度型云台均兼容 |
+| 订阅（外部触发-角度） | `/ptz_visual_servo/aim_angle` | `geometry_msgs/msg/Vector3` | `x=pan_deg, y=tilt_deg, z=zoom`，自动按指纹匹配模板或降级前馈 |
+| 订阅（外部触发-JSON） | `/ptz_visual_servo/aim_json` | `std_msgs/msg/String` | 完整 JSON 请求（可指定 `spec_dir`、`driver_mode`、`slam_mode` 等） |
+| 发布（执行结果） | `/ptz_visual_servo/result` | `std_msgs/msg/String` | JSON 结果（含最终角度、像素误差、内点数、耗时） |
+| 发布（可视化调试图） | `/ptz_visual_servo/debug_image/compressed` | `sensor_msgs/msg/CompressedImage` | 带光学十字准星与目标偏差箭头，可直接在 RViz2 / Foxglove 查看 |
+
+### 2. 内置适配器与配置模板（`config/`）
+
+| 配置文件 | 适用场景 | 后端组合 (`pose` / `image` / `ptz`) |
+| :--- | :--- | :--- |
+| `config/ros_generic.json`（默认） | 任意标准 ROS2 位置型云台与相机 | `ros_topic (Odometry)` / `ros_topic (CompressedImage)` / `ros_topic (JointState)` |
+| `config/ros_twist_vel.json` | 仅支持 `cmd_vel` 速度控制的云台（ONVIF/舵机） | `ros_topic (PoseStamped)` / `ros_topic (Image)` / `ros_topic (Twist)` |
+| `config/unitree_b2_hikmicro.json` | Unitree B2 + 海康云台实机调试验证 | `unitree_ws` / `hikmicro_ros` / `hikmicro_ros`（支持原生 `point_to_image`） |
+
+> 此外：`pose.backend` 还支持 `static`（无 SLAM 固定机位纯视觉伺服）；`image.backend` 支持 `opencv`（直连 RTSP URL 或 USB 摄像头，零 ROS2 图像节点依赖）；`servo.detector` 支持 `sift` / `akaze` / `orb`。
 
 ---
 
-## 三、10x 实机对比实验结果
+## 二、快速上手
 
-完整实拍原图、标注图、2×2 拼图与逐帧指标位于 `captures/exp_20261209_113621/`（目标：工业补水阀管架，`pan=24.0°, tilt=6.8°`，`10.0x`，`2688×1520`）：
-
-| 实验场景 | A. 开环基线（现状） | B. 仅 SLAM 6DoF 前馈（无深度） | C. SLAM + RGB 视觉伺服 (`angle_ibvs`) | D. SLAM + RGB 视觉伺服 (`point_to_image`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Scene 1（典型日常误差）** | 864.4 px (`-1.60°, -1.90°`) | 648.7 px (`+1.20°, -1.20°`) | **39.5 px** (`+0.00°, -0.20°`) | **12.1 px** (`-0.10°, -0.10°`) |
-| **Scene 2（大误差/脱靶出框）** | 1457.1 px (`+2.00°, +3.10°`) | 899.3 px (`-1.80°, +1.40°`) | **43.6 px** (`-0.20°, -0.20°`) | **15.8 px** (`-0.10°, -0.20°`) |
-
-- 场景 1 拼图：`captures/exp_20261209_113621/comparison_scene1_typical_nav_error.jpg`
-- 场景 2 拼图：`captures/exp_20261209_113621/comparison_scene2_large_nav_error_off_frame.jpg`
-- 详细指标 JSON：`captures/exp_20261209_113621/experiment_report.json`
-
----
-
-## 四、调试与验证命令（机器狗调试目录）
+### 1. 安装依赖（非 ROS2 环境即可运行核心库与离线闭环测试）
 
 ```bash
-cd /home/unitree/jushi/ptz_visual_servo
+pip install -r requirements.txt
+# 仅在需要 Unitree B2 导航 WebSocket 适配器时安装：
+pip install websockets>=12.0
+
+# 运行全部单元测试（含端到端合成云台视觉伺服闭环仿真测试）
+python3 -m unittest discover -s tests -v
+```
+
+### 2. 以通用 ROS2 话题节点运行
+
+```bash
 source env.sh
 
-# 1. 运行全部单元测试（几何、双视角三角化、IBVS Roll 解耦、空间指纹路由）
-python3 -m unittest discover -s tests -v
+# 启动通用视觉伺服节点（按需替换为自己的配置文件）
+python3 scripts/run_ros_node.py --config config/ros_generic.json
 
-# 2. 只读分析导航日志
-python3 scripts/analyze_nav_log.py --since 2026-12-01 --out captures/nav_log_report.json
+# 通过标准 ROS2 话题触发一次对准（x=pan, y=tilt, z=zoom）
+ros2 topic pub --once /ptz_visual_servo/aim_angle geometry_msgs/msg/Vector3 "{x: 24.0, y: 6.8, z: 10.0}"
 
-# 3. 示教目标（采多倍率模板 + 记 SLAM 6DoF 位姿）
-python3 scripts/teach_target.py --name valve_01 --out-dir captures/specs/valve_01 --zooms 2.0,5.0,10.0
-
-# 4. 指定模板执行 SLAM 前馈 + 阶梯视觉伺服
-python3 scripts/aim_and_capture.py --spec-dir captures/specs/valve_01 --out-dir captures/manual_test --driver point_to_image --restore
-
-# 5. 无点位 ID 模式：仅输入 (pan, tilt, zoom)，自动按空间指纹查表或降级 SLAM 前馈
-python3 scripts/auto_aim_by_angle.py --pan 24.0 --tilt 6.8 --zoom 10.0 --driver point_to_image --restore
-
-# 6. 复现 10x 安全对比实验（自动校验机器狗静止并还原云台）
-python3 scripts/run_comparison_exp.py --pan 24.0 --tilt 6.8 --zooms 2.0,5.0,10.0
+# 或通过 JSON 话题指定模板目录
+ros2 topic pub --once /ptz_visual_servo/aim_json std_msgs/msg/String \
+  "{data: '{\"spec_dir\": \"captures/specs/valve_01\", \"driver_mode\": \"angle_ibvs\"}'}"
 ```
+
+### 3. 命令行工具（示教 / 单次对准 / 无点位 ID 路由 / 对比基准）
+
+```bash
+source env.sh
+
+# 示教目标并自动注册到空间指纹表（支持定焦 1.0 或多倍率 2.0,5.0,10.0）
+python3 scripts/teach_target.py \
+  --config config/ros_generic.json \
+  --name valve_01 \
+  --out-dir captures/specs/valve_01 \
+  --zooms 2.0,5.0,10.0 \
+  --register captures/point_registry.json
+
+# 仅传云台角度 (pan, tilt, zoom)，自动按空间指纹命中模板或降级 SLAM 前馈
+python3 scripts/auto_aim_by_angle.py \
+  --config config/ros_generic.json \
+  --pan 24.0 --tilt 6.8 --zoom 10.0 --restore
+```
+
+---
+
+## 三、实机验证数据（Unitree B2 + Hikmicro 10x 光学变焦）
+
+> 机器狗端仅保留 `/home/unitree/jushi/ptz_visual_servo` 作为独立调试目录，**不做正式部署**，不影响现有导航与巡检流程。
+
+在 `2688×1520`、`10.0x` 变焦下，注入来自真实巡检日志（`captures/nav_log_report.json`，2024 次到达统计：正常到位 `|yaw_err|` P90 = `2.88°`、`|roll|` P90 = `4.63°`、`|pitch|` P90 = `4.69°`）的姿态偏差及模拟未知深度残差，对比结果如下（完整原图、标注图与 2×2 拼图位于 `captures/exp_20261209_113621/`）：
+
+| 实验场景 | A. 开环基线 | B. 仅 SLAM 6DoF 前馈（无深度） | C. SLAM + 通用 `angle_ibvs`（无深度） | D. SLAM + 原生 `point_to_image`（无深度） |
+| :--- | :---: | :---: | :---: | :---: |
+| **Scene 1（典型日常偏差）** | 864.4 px (`-1.60°, -1.90°`) | 648.7 px (`+1.20°, -1.20°`) | **39.5 px** (`+0.00°, -0.20°`) | **12.1 px** (`-0.10°, -0.10°`) |
+| **Scene 2（大偏差/脱靶出框）** | 1457.1 px (`+2.00°, +3.10°`) | 899.3 px (`-1.80°, +1.40°`) | **43.6 px** (`-0.20°, -0.20°`) | **15.8 px** (`-0.10°, -0.20°`) |

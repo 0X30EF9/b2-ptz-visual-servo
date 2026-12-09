@@ -1,10 +1,11 @@
-"""Standalone SLAM feedforward + RGB visual servoing for Unitree B2 Hikmicro PTZ."""
+"""Generic SLAM 6DoF feedforward + depth-free RGB visual servoing for PTZ cameras."""
 
 __all__ = [
+    "interfaces",
     "geometry",
-    "slam_client",
-    "ptz_ros_client",
     "vision",
     "servo",
     "registry",
+    "adapters",
+    "ros_node",
 ]

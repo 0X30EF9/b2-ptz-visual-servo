@@ -1,0 +1,64 @@
+{
+  "pose": {
+    "backend": "unitree_ws",
+    "ws_url": "ws://192.168.123.162:18082",
+    "timeout_sec": 3.0
+  },
+  "image": {
+    "backend": "hikmicro_ros",
+    "get_images_service": "/hikmicro/get_images",
+    "service_timeout_sec": 10.0
+  },
+  "ptz": {
+    "backend": "hikmicro_ros",
+    "get_position_service": "/hikmicro/ptz/get_position",
+    "move_position_service": "/hikmicro/ptz/move_to_position",
+    "point_to_image_service": "/hikmicro/ptz/point_to_image",
+    "get_images_service": "/hikmicro/get_images",
+    "service_timeout_sec": 10.0,
+    "move_timeout_sec": 12.0,
+    "move_tolerance_deg": 0.15,
+    "settle_after_move_sec": 0.8,
+    "settle_after_zoom_sec": 1.6
+  },
+  "ros_node": {
+    "aim_angle_topic": "/ptz_visual_servo/aim_angle",
+    "aim_json_topic": "/ptz_visual_servo/aim_json",
+    "result_topic": "/ptz_visual_servo/result",
+    "debug_image_topic": "/ptz_visual_servo/debug_image/compressed"
+  },
+  "extrinsics": {
+    "base_to_gimbal_translation_m": [0.22, 0.0, 0.28],
+    "base_to_gimbal_rpy_deg": [0.0, 0.0, 0.0],
+    "pan_clockwise_positive": true,
+    "tilt_up_positive": true
+  },
+  "camera": {
+    "image_width": 2688,
+    "image_height": 1520,
+    "focal_curve_px": {
+      "1.0": [2588.0, 2613.0],
+      "2.0": [4716.0, 4580.0],
+      "5.0": [11790.0, 11450.0],
+      "10.0": [23580.0, 22900.0],
+      "20.0": [47160.0, 45800.0],
+      "25.0": [58950.0, 57250.0]
+    },
+    "osd_mask_boxes_norm": [
+      [0.0, 0.0, 0.52, 0.15],
+      [0.66, 0.85, 1.0, 1.0]
+    ]
+  },
+  "servo": {
+    "driver_mode": "point_to_image",
+    "detector": "sift",
+    "max_features": 2000,
+    "gain_kp": 0.85,
+    "max_iters_per_stage": 4,
+    "converge_px_high_zoom": 35.0,
+    "converge_px_low_zoom": 55.0,
+    "min_homography_inliers": 14,
+    "max_step_deg": 18.0,
+    "work_scale": 0.5
+  }
+}

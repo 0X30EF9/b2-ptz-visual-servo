@@ -1,0 +1,67 @@
+{
+  "pose": {
+    "backend": "ros_topic",
+    "pose_topic": "/slam/pose",
+    "pose_msg_type": "pose_stamped",
+    "goal_topic": "/goal_pose",
+    "qos_reliability": "best_effort",
+    "max_age_sec": 3.0
+  },
+  "image": {
+    "backend": "ros_topic",
+    "topic": "/camera/image_raw",
+    "msg_type": "raw",
+    "qos_reliability": "best_effort",
+    "qos_depth": 2,
+    "max_age_sec": 2.0
+  },
+  "ptz": {
+    "backend": "ros_topic",
+    "state_topic": "/ptz/position",
+    "state_msg_type": "vector3",
+    "cmd_topic": "/ptz/cmd_vel",
+    "cmd_msg_type": "twist",
+    "angle_unit": "deg",
+    "move_tolerance_deg": 0.25,
+    "move_timeout_sec": 12.0,
+    "settle_after_move_sec": 0.5,
+    "twist_kp": 0.08,
+    "twist_max_vel": 0.6,
+    "twist_invert_pan": true,
+    "twist_invert_tilt": false
+  },
+  "ros_node": {
+    "aim_angle_topic": "/ptz_visual_servo/aim_angle",
+    "aim_json_topic": "/ptz_visual_servo/aim_json",
+    "result_topic": "/ptz_visual_servo/result",
+    "debug_image_topic": "/ptz_visual_servo/debug_image/compressed"
+  },
+  "extrinsics": {
+    "base_to_gimbal_translation_m": [0.0, 0.0, 0.25],
+    "base_to_gimbal_rpy_deg": [0.0, 0.0, 0.0],
+    "pan_clockwise_positive": true,
+    "tilt_up_positive": true
+  },
+  "camera": {
+    "image_width": 1920,
+    "image_height": 1080,
+    "focal_curve_px": {
+      "1.0": [1660.0, 1660.0],
+      "2.0": [3320.0, 3320.0],
+      "5.0": [8300.0, 8300.0]
+    },
+    "osd_mask_boxes_norm": []
+  },
+  "servo": {
+    "driver_mode": "angle_ibvs",
+    "detector": "akaze",
+    "max_features": 1500,
+    "gain_kp": 0.8,
+    "max_iters_per_stage": 4,
+    "converge_px_high_zoom": 30.0,
+    "converge_px_low_zoom": 50.0,
+    "min_homography_inliers": 12,
+    "max_step_deg": 15.0,
+    "work_scale": 0.5
+  }
+}

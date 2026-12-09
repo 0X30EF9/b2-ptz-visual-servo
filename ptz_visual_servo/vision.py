@@ -1,4 +1,4 @@
-"""CPU-friendly visual target localization with OSD watermark masking and diagnostics."""
+"""CPU-friendly multi-detector visual target localization with optional OSD masking."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def build_osd_mask(
     osd_boxes_norm: Sequence[Sequence[float]],
     border_margin: float = 0.02,
 ) -> np.ndarray:
-    """Return uint8 mask (255=valid, 0=ignored) excluding Hikmicro OSD watermarks and borders."""
+    """Return uint8 mask (255=valid, 0=ignored) excluding optional OSD watermarks and borders."""
     mask = np.full((height, width), 255, dtype=np.uint8)
     mx = int(round(width * border_margin))
     my = int(round(height * border_margin))
@@ -52,21 +52,40 @@ def build_osd_mask(
     return mask
 
 
+def _create_detector(name: str, max_features: int):
+    key = str(name).lower()
+    if key == "sift" and hasattr(cv2, "SIFT_create"):
+        return "sift", cv2.SIFT_create(nfeatures=int(max_features)), cv2.BFMatcher(cv2.NORM_L2), 0.72
+    if key == "akaze" and hasattr(cv2, "AKAZE_create"):
+        return "akaze", cv2.AKAZE_create(), cv2.BFMatcher(cv2.NORM_HAMMING), 0.75
+    if key == "orb" or not hasattr(cv2, "SIFT_create"):
+        return "orb", cv2.ORB_create(nfeatures=int(max_features)), cv2.BFMatcher(cv2.NORM_HAMMING), 0.78
+    return "sift", cv2.SIFT_create(nfeatures=int(max_features)), cv2.BFMatcher(cv2.NORM_L2), 0.72
+
+
+def _homography_method() -> int:
+    return getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
+
+
 class VisualLocalizer:
-    """Locates the reference target point inside a live RGB frame without depth."""
+    """Locates the reference target point inside a live RGB frame without depth.
+
+    Supports pluggable CPU feature detectors (`sift`, `akaze`, `orb`) plus automatic
+    normalized cross-correlation (NCC) template fallback for fine alignment.
+    """
 
     def __init__(
         self,
-        osd_boxes_norm: Sequence[Sequence[float]],
+        osd_boxes_norm: Sequence[Sequence[float]] = (),
         work_scale: float = 0.5,
         min_inliers: int = 14,
-        sift_features: int = 2000,
+        detector: str = "sift",
+        max_features: int = 2000,
     ) -> None:
         self.osd_boxes_norm = [list(b) for b in osd_boxes_norm]
         self.work_scale = float(work_scale)
         self.min_inliers = int(min_inliers)
-        self._sift = cv2.SIFT_create(nfeatures=int(sift_features))
-        self._bf = cv2.BFMatcher(cv2.NORM_L2)
+        self.detector_name, self._detector, self._bf, self._ratio = _create_detector(detector, max_features)
 
     def _prep_gray(self, img_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
         s = self.work_scale
@@ -75,7 +94,6 @@ class VisualLocalizer:
         else:
             small = img_bgr
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        # Mild CLAHE improves stability under illumination drift / backlight
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         gray = clahe.apply(gray)
         mask = build_osd_mask(gray.shape[0], gray.shape[1], self.osd_boxes_norm)
@@ -99,20 +117,19 @@ class VisualLocalizer:
         g_ref, m_ref, s = self._prep_gray(ref_bgr)
         g_cur, m_cur, _ = self._prep_gray(cur_bgr)
 
-        kp1, des1 = self._sift.detectAndCompute(g_ref, m_ref)
-        kp2, des2 = self._sift.detectAndCompute(g_cur, m_cur)
+        kp1, des1 = self._detector.detectAndCompute(g_ref, m_ref)
+        kp2, des2 = self._detector.detectAndCompute(g_cur, m_cur)
 
-        sift_reason = "insufficient_features"
+        feat_reason = "insufficient_features"
         if des1 is not None and des2 is not None and len(kp1) >= 12 and len(kp2) >= 12:
             raw = self._bf.knnMatch(des1, des2, k=2)
-            good = [m for pair in raw if len(pair) == 2 for m, n in [pair] if m.distance < 0.72 * n.distance]
+            good = [m for pair in raw if len(pair) == 2 for m, n in [pair] if m.distance < self._ratio * n.distance]
             if len(good) >= self.min_inliers:
                 p1 = np.float32([kp1[m.queryIdx].pt for m in good])
                 p2 = np.float32([kp2[m.trainIdx].pt for m in good])
-                H, inlier_mask = cv2.findHomography(p1, p2, cv2.USAC_MAGSAC, 4.0)
+                H, inlier_mask = cv2.findHomography(p1, p2, _homography_method(), 4.0)
                 if H is not None and inlier_mask is not None:
                     inliers = int(inlier_mask.sum())
-                    # Check geometric sanity of homography (determinant / area scale)
                     det = float(np.linalg.det(H[:2, :2]))
                     scale_ratio = math.sqrt(abs(det)) if abs(det) > 1e-9 else 0.0
                     if inliers >= self.min_inliers and 0.45 <= scale_ratio <= 2.2:
@@ -120,13 +137,12 @@ class VisualLocalizer:
                         proj = cv2.perspectiveTransform(pt, H)[0, 0]
                         u_cur = float(proj[0]) / s
                         v_cur = float(proj[1]) / s
-                        # Reject wildly out-of-frame degenerate projections
                         if -0.35 * W_full <= u_cur <= 1.35 * W_full and -0.35 * H_full <= v_cur <= 1.35 * H_full:
                             eu = u_cur - W_full / 2.0
                             ev = v_cur - H_full / 2.0
                             return MatchResult(
                                 ok=True,
-                                method="sift_magsac",
+                                method=f"{self.detector_name}_homography",
                                 target_u=u_cur,
                                 target_v=v_cur,
                                 err_u=eu,
@@ -138,19 +154,19 @@ class VisualLocalizer:
                                 scale_ratio=scale_ratio,
                                 reason="ok",
                             )
-                    sift_reason = f"homography_rejected(inliers={inliers},scale={scale_ratio:.2f})"
+                    feat_reason = f"homography_rejected(inliers={inliers},scale={scale_ratio:.2f})"
                 else:
-                    sift_reason = "homography_none"
+                    feat_reason = "homography_none"
             else:
-                sift_reason = f"too_few_good_matches({len(good)})"
+                feat_reason = f"too_few_good_matches({len(good)})"
 
         if allow_ncc_fallback:
             ncc = self._ncc_template_fallback(g_ref, g_cur, ref_u * s, ref_v * s, s, W_full, H_full)
             if ncc.ok:
                 return ncc
-            return MatchResult(ok=False, method="failed", reason=f"{sift_reason}; {ncc.reason}")
+            return MatchResult(ok=False, method="failed", reason=f"{feat_reason}; {ncc.reason}")
 
-        return MatchResult(ok=False, method="failed", reason=sift_reason)
+        return MatchResult(ok=False, method="failed", reason=feat_reason)
 
     def _ncc_template_fallback(
         self,
@@ -166,15 +182,15 @@ class VisualLocalizer:
         hr, wr = g_ref.shape
         pw = int(wr * 0.36)
         ph = int(hr * 0.36)
+        y_pad = 0.16 if self.osd_boxes_norm else 0.04
         x0 = max(int(wr * 0.05), min(wr - pw - 1, int(round(ref_u_s - pw / 2))))
-        y0 = max(int(hr * 0.16), min(hr - ph - 1, int(round(ref_v_s - ph / 2))))
+        y0 = max(int(hr * y_pad), min(hr - ph - 1, int(round(ref_v_s - ph / 2))))
         tpl = g_ref[y0 : y0 + ph, x0 : x0 + pw]
         if tpl.size == 0 or tpl.shape[0] < 32 or tpl.shape[1] < 32:
             return MatchResult(ok=False, method="ncc", reason="ncc_patch_too_small")
 
-        # Search only inside valid non-OSD vertical band
-        sy0 = int(hr * 0.15)
-        sy1 = int(hr * 0.85)
+        sy0 = int(hr * (0.15 if self.osd_boxes_norm else 0.0))
+        sy1 = int(hr * (0.85 if self.osd_boxes_norm else 1.0))
         search = g_cur[sy0:sy1, :]
         if search.shape[0] <= tpl.shape[0] or search.shape[1] <= tpl.shape[1]:
             return MatchResult(ok=False, method="ncc", reason="ncc_search_too_small")
@@ -184,7 +200,6 @@ class VisualLocalizer:
         if max_val < 0.62:
             return MatchResult(ok=False, method="ncc", reason=f"ncc_low_score({max_val:.2f})")
 
-        # Map ref point offset relative to patch top-left
         u_s = max_loc[0] + (ref_u_s - x0)
         v_s = sy0 + max_loc[1] + (ref_v_s - y0)
         u_cur = float(u_s) / s
@@ -219,7 +234,6 @@ def draw_annotated_frame(
     h, w = out.shape[:2]
     cx, cy = w // 2, h // 2
 
-    # Optical center reticle (green)
     cv2.line(out, (cx - 60, cy), (cx + 60, cy), (0, 220, 0), 3)
     cv2.line(out, (cx, cy - 60), (cx, cy + 60), (0, 220, 0), 3)
     cv2.circle(out, (cx, cy), 35, (0, 220, 0), 2)
@@ -249,7 +263,6 @@ def draw_annotated_frame(
                 4,
             )
 
-    # Top-left semi-transparent banner (placed below OSD or over top-right)
     overlay = out.copy()
     cv2.rectangle(overlay, (0, h - 130), (w, h), (15, 15, 15), -1)
     cv2.addWeighted(overlay, 0.65, out, 0.35, 0, out)

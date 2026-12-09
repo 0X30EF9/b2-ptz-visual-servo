@@ -1,9 +1,8 @@
-"""SLAM 6DoF feedforward + staged-zoom depth-free RGB visual servo controller."""
+"""Hardware-agnostic SLAM 6DoF feedforward + staged-zoom depth-free RGB visual servo controller."""
 
 from __future__ import annotations
 
 import json
-import math
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -22,13 +21,16 @@ from .geometry import (
     pixel_error_to_ptz_delta,
     wrap_deg_360,
 )
-from .ptz_ros_client import PtzRosClient, PtzState
+from .interfaces import ImageProvider, PtzActuator
 from .vision import MatchResult, VisualLocalizer
 
 
 class SlamVisualServoController:
-    def __init__(self, ptz: PtzRosClient, cfg: dict) -> None:
+    """Generic controller operating strictly against PtzActuator + ImageProvider interfaces."""
+
+    def __init__(self, ptz: PtzActuator, image: ImageProvider, cfg: dict) -> None:
         self.ptz = ptz
+        self.image = image
         self.cfg = cfg
         self.extrinsics = GimbalExtrinsics.from_dict(cfg.get("extrinsics", {}))
         cam_cfg = cfg.get("camera", {})
@@ -41,11 +43,21 @@ class SlamVisualServoController:
         self.converge_px_high = float(servo_cfg.get("converge_px_high_zoom", 35.0))
         self.converge_px_low = float(servo_cfg.get("converge_px_low_zoom", 55.0))
         self.max_step_deg = float(servo_cfg.get("max_step_deg", 18.0))
+        self.move_tol_deg = float(cfg.get("ptz", {}).get("move_tolerance_deg", 0.15))
         self.localizer = VisualLocalizer(
             osd_boxes_norm=osd_boxes,
             work_scale=float(servo_cfg.get("work_scale", 0.5)),
             min_inliers=int(servo_cfg.get("min_homography_inliers", 14)),
+            detector=str(servo_cfg.get("detector", "sift")),
+            max_features=int(servo_cfg.get("max_features", 2000)),
         )
+
+    def _resolve_driver(self, requested: Optional[str]) -> str:
+        mode = str(requested or self.driver_mode).lower()
+        if mode == "point_to_image" and not self.ptz.supports_point_to_image():
+            # Graceful fallback for generic ROS2 / non-Hikvision gimbals
+            return "angle_ibvs"
+        return mode
 
     def teach_target(
         self,
@@ -54,22 +66,24 @@ class SlamVisualServoController:
         ref_pose: SlamPose6DoF,
         ref_pan: float,
         ref_tilt: float,
-        zoom_stages: Sequence[float],
+        zoom_stages: Sequence[float] = (1.0,),
         *,
         estimated_depth_m: Optional[float] = None,
         target_map_xyz: Optional[Sequence[float]] = None,
     ) -> dict:
-        """Capture multi-zoom reference templates at the ground-truth PTZ pointing direction."""
+        """Capture single- or multi-zoom reference templates at the ground-truth PTZ angle."""
         save_dir = Path(save_dir)
         save_dir.mkdir(parents=True, exist_ok=True)
         stages_meta = []
+        sorted_zooms = sorted(float(v) for v in (zoom_stages or [1.0]))
 
-        for z in sorted(float(v) for v in zoom_stages):
-            state = self.ptz.move_to_position(ref_pan, ref_tilt, zoom=z, tolerance_deg=0.15)
-            img = self.ptz.grab_visible_image()
+        for z in sorted_zooms:
+            state = self.ptz.move_to_position(
+                ref_pan, ref_tilt, zoom=z if len(sorted_zooms) > 1 or z > 1.0 else None, tolerance_deg=self.move_tol_deg
+            )
+            img = self.image.grab_bgr_image()
             fname = f"ref_z{z:.1f}x.jpg"
-            fpath = save_dir / fname
-            cv2.imwrite(str(fpath), img)
+            cv2.imwrite(str(save_dir / fname), img)
             h, w = img.shape[:2]
             stages_meta.append(
                 {
@@ -91,7 +105,7 @@ class SlamVisualServoController:
             "ref_ptz": {
                 "pan": round(ref_pan, 2),
                 "tilt": round(ref_tilt, 2),
-                "target_zoom": round(max(float(z) for z in zoom_stages), 2),
+                "target_zoom": round(max(sorted_zooms), 2),
             },
             "estimated_depth_m": estimated_depth_m,
             "target_map_xyz": list(target_map_xyz) if target_map_xyz is not None else None,
@@ -107,7 +121,6 @@ class SlamVisualServoController:
         slam_mode: str = "attitude_only",
         override_depth_m: Optional[float] = None,
     ) -> Tuple[float, float, str]:
-        """Compute feedforward PTZ (pan, tilt) from SLAM 6DoF pose."""
         ref_pose = SlamPose6DoF.from_dict(spec["ref_slam_pose"])
         ref_pan = float(spec["ref_ptz"]["pan"])
         ref_tilt = float(spec["ref_ptz"]["tilt"])
@@ -137,7 +150,6 @@ class SlamVisualServoController:
         camera_roll_override_deg: Optional[float] = None,
         override_depth_m: Optional[float] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
-        """Execute SLAM feedforward + optional staged-zoom RGB visual servoing, then capture."""
         spec_dir = Path(spec_dir)
         spec = json.loads((spec_dir / "target_spec.json").read_text(encoding="utf-8"))
         stages = sorted(spec["stages"], key=lambda s: float(s["zoom_cmd"]))
@@ -150,10 +162,9 @@ class SlamVisualServoController:
         ff_pan, ff_tilt, ff_label = self.compute_slam_feedforward(
             spec, cur_pose, slam_mode=slam_mode, override_depth_m=override_depth_m
         )
-        # Apply optional bias (used in stationary benchmarks to represent unmodeled translation/extrinsic error)
         start_pan = wrap_deg_360(ff_pan + float(initial_ptz_bias_deg[0]))
         start_tilt = max(-90.0, min(90.0, ff_tilt + float(initial_ptz_bias_deg[1])))
-        active_driver = driver_mode or self.driver_mode
+        active_driver = self._resolve_driver(driver_mode)
 
         if camera_roll_override_deg is not None:
             cam_roll_deg = float(camera_roll_override_deg)
@@ -164,8 +175,11 @@ class SlamVisualServoController:
 
         if not enable_visual_servo:
             target_zoom = float(final_stage["zoom_cmd"])
-            st = self.ptz.move_to_position(start_pan, start_tilt, zoom=target_zoom, tolerance_deg=0.15)
-            final_img = self.ptz.grab_visible_image()
+            st = self.ptz.move_to_position(
+                start_pan, start_tilt, zoom=target_zoom if target_zoom > 1.0 or len(stages) > 1 else None,
+                tolerance_deg=self.move_tol_deg,
+            )
+            final_img = self.image.grab_bgr_image()
             final_match = self.localizer.locate_target(
                 final_ref_img, final_img, tuple(final_stage["ref_point_px"])
             )
@@ -182,7 +196,6 @@ class SlamVisualServoController:
             }
             return final_img, meta
 
-        # Staged-zoom depth-free RGB visual servoing
         cur_pan, cur_tilt = start_pan, start_tilt
         last_img = None
         last_state = None
@@ -195,7 +208,10 @@ class SlamVisualServoController:
             is_final_stage = stage_idx == len(stages) - 1
             conv_px = self.converge_px_high if is_final_stage else self.converge_px_low
 
-            st = self.ptz.move_to_position(cur_pan, cur_tilt, zoom=z_cmd, tolerance_deg=0.15)
+            st = self.ptz.move_to_position(
+                cur_pan, cur_tilt, zoom=z_cmd if len(stages) > 1 or z_cmd > 1.0 else None,
+                tolerance_deg=self.move_tol_deg,
+            )
             cur_pan, cur_tilt = st.pan, st.tilt
             last_state = st
 
@@ -204,10 +220,10 @@ class SlamVisualServoController:
             adaptive_gain = self.gain_kp
 
             for it in range(self.max_iters):
-                frame = self.ptz.grab_visible_image()
+                frame = self.image.grab_bgr_image()
                 last_img = frame
                 match = self.localizer.locate_target(ref_img, frame, ref_pt)
-                step_rec = {
+                step_rec: Dict[str, Any] = {
                     "stage_zoom": z_cmd,
                     "iter": it,
                     "ptz_before": [round(cur_pan, 2), round(cur_tilt, 2), round(st.zoom, 2)],
@@ -226,14 +242,12 @@ class SlamVisualServoController:
                     stage_converged = True
                     break
 
-                # Adaptive damping if error increased vs previous iteration
                 if prev_err_px is not None and match.err_px > prev_err_px * 0.9:
                     adaptive_gain = max(0.35, adaptive_gain * 0.6)
                 prev_err_px = match.err_px
 
                 if active_driver == "point_to_image":
                     h_im, w_im = frame.shape[:2]
-                    # Clamp target point inside frame for SDK call
                     tx = max(0, min(w_im - 1, int(round(match.target_u))))
                     ty = max(0, min(h_im - 1, int(round(match.target_v))))
                     st = self.ptz.point_to_image(tx, ty, w_im, h_im, box_width=0, box_height=0, settle_sec=1.2)
@@ -255,15 +269,14 @@ class SlamVisualServoController:
                         max_step_deg=self.max_step_deg,
                         extrinsics=self.extrinsics,
                     )
-                    # Skip sub-resolution commands (<0.1 deg)
-                    if abs(d_pan) < 0.08 and abs(d_tilt) < 0.08:
+                    if abs(d_pan) < 0.05 and abs(d_tilt) < 0.05:
                         step_rec["action"] = "sub_resolution_stop"
                         trace.append(step_rec)
                         stage_converged = True
                         break
                     target_p = wrap_deg_360(cur_pan + d_pan)
                     target_t = max(-90.0, min(90.0, cur_tilt + d_tilt))
-                    st = self.ptz.move_to_position(target_p, target_t, zoom=None, tolerance_deg=0.15)
+                    st = self.ptz.move_to_position(target_p, target_t, zoom=None, tolerance_deg=self.move_tol_deg)
                     cur_pan, cur_tilt = st.pan, st.tilt
                     step_rec["action"] = "angle_ibvs"
                     step_rec["delta_deg"] = [round(d_pan, 2), round(d_tilt, 2)]
@@ -272,9 +285,8 @@ class SlamVisualServoController:
                 last_state = st
                 trace.append(step_rec)
 
-            # After last control step in final stage, grab verification frame if not already converged on latest frame
             if is_final_stage and not stage_converged:
-                last_img = self.ptz.grab_visible_image()
+                last_img = self.image.grab_bgr_image()
                 last_state = self.ptz.get_position()
 
         assert last_img is not None and last_state is not None

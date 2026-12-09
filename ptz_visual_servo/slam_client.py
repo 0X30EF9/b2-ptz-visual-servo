@@ -1,62 +1,12 @@
-"""Read-only SLAM WebSocket client with safety gating (never sends robot motion commands)."""
+"""Read-only Unitree B2 SLAM WebSocket client with safety gating (optional vendor backend)."""
 
 from __future__ import annotations
 
 import json
-import math
 import time
-from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
-from websockets.sync.client import connect
-
-from .geometry import SlamPose6DoF, rpy_deg_to_rot, rot_to_quat
-
-
-@dataclass(frozen=True)
-class NavTargetPose:
-    """Nominal target pose dispatched by the inspection scheduler (ctrl_info.targetPose)."""
-
-    x: float
-    y: float
-    z: float
-    yaw_rad: float
-    roll_rad: float = 0.0
-    pitch_rad: float = 0.0
-
-    @classmethod
-    def from_ctrl_target(cls, data: dict) -> "NavTargetPose":
-        return cls(
-            x=float(data.get("x", 0.0)),
-            y=float(data.get("y", 0.0)),
-            z=float(data.get("z", 0.0)),
-            yaw_rad=float(data.get("yaw", 0.0)),
-            roll_rad=float(data.get("roll", 0.0)),
-            pitch_rad=float(data.get("pitch", 0.0)),
-        )
-
-    @property
-    def yaw_deg(self) -> float:
-        return math.degrees(self.yaw_rad)
-
-    def to_slam_pose(self) -> SlamPose6DoF:
-        """Convert nominal target pose to SlamPose6DoF for zero-template feedforward."""
-        R = rpy_deg_to_rot(
-            math.degrees(self.roll_rad),
-            math.degrees(self.pitch_rad),
-            math.degrees(self.yaw_rad),
-        )
-        qx, qy, qz, qw = rot_to_quat(R)
-        return SlamPose6DoF(x=self.x, y=self.y, z=self.z, q_x=qx, q_y=qy, q_z=qz, q_w=qw)
-
-    def to_dict(self) -> dict:
-        return {
-            "x": round(self.x, 4),
-            "y": round(self.y, 4),
-            "z": round(self.z, 4),
-            "yaw_rad": round(self.yaw_rad, 5),
-            "yaw_deg": round(self.yaw_deg, 3),
-        }
+from .geometry import NavTargetPose, SlamPose6DoF
 
 
 class ReadOnlySlamClient:
@@ -68,6 +18,8 @@ class ReadOnlySlamClient:
 
     def read_snapshot(self) -> Dict[str, Any]:
         """Read latest pos_info and ctrl_info without sending any command to the robot."""
+        from websockets.sync.client import connect
+
         got: Dict[str, Any] = {}
         deadline = time.monotonic() + self.timeout_sec
         with connect(self.ws_url, open_timeout=2.0, close_timeout=1.0) as ws:
@@ -122,7 +74,6 @@ class ReadOnlySlamClient:
         return pose, safety
 
     def get_idle_state(self) -> Tuple[SlamPose6DoF, Optional[NavTargetPose], Dict[str, Any]]:
-        """Verify robot is idle and return (actual_6dof_pose, nominal_nav_target_pose, safety)."""
         pose, safety = self.get_pose_and_safety()
         if not safety["safe_for_ptz_experiment"]:
             raise RuntimeError(

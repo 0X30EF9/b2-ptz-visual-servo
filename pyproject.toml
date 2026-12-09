@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ptz-visual-servo"
+version = "0.2.0"
+description = "Generic SLAM 6DoF feedforward and depth-free RGB visual servoing for PTZ cameras over standard ROS2 topics"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.21",
+    "opencv-python>=4.6",
+]
+
+[project.optional-dependencies]
+unitree = ["websockets>=12.0"]
+
+[tool.setuptools.packages.find]
+include = ["ptz_visual_servo*"]

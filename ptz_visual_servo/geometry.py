@@ -57,6 +57,51 @@ class SlamPose6DoF:
 
 
 @dataclass(frozen=True)
+class NavTargetPose:
+    """Nominal navigation target pose (e.g. from ROS2 goal topic or navigation controller)."""
+
+    x: float
+    y: float
+    z: float
+    yaw_rad: float
+    roll_rad: float = 0.0
+    pitch_rad: float = 0.0
+
+    @classmethod
+    def from_ctrl_target(cls, data: dict) -> "NavTargetPose":
+        return cls(
+            x=float(data.get("x", 0.0)),
+            y=float(data.get("y", 0.0)),
+            z=float(data.get("z", 0.0)),
+            yaw_rad=float(data.get("yaw", 0.0)),
+            roll_rad=float(data.get("roll", 0.0)),
+            pitch_rad=float(data.get("pitch", 0.0)),
+        )
+
+    @property
+    def yaw_deg(self) -> float:
+        return math.degrees(self.yaw_rad)
+
+    def to_slam_pose(self) -> SlamPose6DoF:
+        R = rpy_deg_to_rot(
+            math.degrees(self.roll_rad),
+            math.degrees(self.pitch_rad),
+            math.degrees(self.yaw_rad),
+        )
+        qx, qy, qz, qw = rot_to_quat(R)
+        return SlamPose6DoF(x=self.x, y=self.y, z=self.z, q_x=qx, q_y=qy, q_z=qz, q_w=qw)
+
+    def to_dict(self) -> dict:
+        return {
+            "x": round(self.x, 4),
+            "y": round(self.y, 4),
+            "z": round(self.z, 4),
+            "yaw_rad": round(self.yaw_rad, 5),
+            "yaw_deg": round(self.yaw_deg, 3),
+        }
+
+
+@dataclass(frozen=True)
 class GimbalExtrinsics:
     """Static transform from robot base frame (SLAM body) to PTZ gimbal base frame."""
 
