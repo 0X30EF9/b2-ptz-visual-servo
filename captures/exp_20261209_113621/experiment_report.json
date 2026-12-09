@@ -1,0 +1,965 @@
+{
+  "run_id": "exp_20261209_113621",
+  "live_slam_pose": {
+    "x": -0.3026968240737915,
+    "y": -0.22969187796115875,
+    "z": -0.5331792831420898,
+    "q_x": -0.007606436177531928,
+    "q_y": -0.010976012013583976,
+    "q_z": -0.007633396783722788,
+    "q_w": 0.9998816932730077,
+    "roll_deg": -0.8622,
+    "pitch_deg": -1.2644,
+    "yaw_deg": -0.8653
+  },
+  "initial_ptz": {
+    "pan": 13.2,
+    "tilt": 4.0,
+    "zoom": 1.0
+  },
+  "target_gt_ptz": {
+    "pan": 24.0,
+    "tilt": 6.8,
+    "zoom_stages": [
+      2.0,
+      5.0,
+      10.0
+    ]
+  },
+  "scenarios": [
+    {
+      "name": "scene1_typical_nav_error",
+      "desc": "Typical B2 nav error (yaw=+2.4, pitch=+2.2, roll=-2.5) + unmodeled unknown-depth residual (pan=+1.3, tilt=-1.1)",
+      "attitude_induced_shift_deg": [
+        -2.86,
+        -0.85
+      ],
+      "open_loop_bias_deg": [
+        -1.56,
+        -1.95
+      ],
+      "post_slam_residual_deg": [
+        1.3,
+        -1.1
+      ],
+      "cases": {
+        "A_open_loop": {
+          "feedforward_mode": "open_loop_no_slam",
+          "visual_servo": false,
+          "driver_mode": "none",
+          "initial_cmd": {
+            "pan": 22.44,
+            "tilt": 4.85
+          },
+          "final_ptz": {
+            "pan": 22.4,
+            "tilt": 4.9,
+            "zoom": 10.0
+          },
+          "elapsed_sec": 4.0,
+          "final_match": {
+            "ok": true,
+            "method": "sift_magsac",
+            "target_u": 1934.3,
+            "target_v": 128.6,
+            "err_u": 590.3,
+            "err_v": -631.4,
+            "err_px": 864.4,
+            "inliers": 302,
+            "total_good": 319,
+            "confidence": 0.947,
+            "scale_ratio": 0.999,
+            "reason": "ok"
+          },
+          "trace": [],
+          "gt_angle_err_deg": {
+            "dpan": -1.6,
+            "dtilt": -1.9
+          }
+        },
+        "B_slam_6dof_only": {
+          "feedforward_mode": "open_loop_no_slam",
+          "visual_servo": false,
+          "driver_mode": "none",
+          "initial_cmd": {
+            "pan": 25.3,
+            "tilt": 5.7
+          },
+          "final_ptz": {
+            "pan": 25.2,
+            "tilt": 5.6,
+            "zoom": 10.0
+          },
+          "elapsed_sec": 3.83,
+          "final_match": {
+            "ok": true,
+            "method": "sift_magsac",
+            "target_u": 861.1,
+            "target_v": 326.9,
+            "err_u": -482.9,
+            "err_v": -433.1,
+            "err_px": 648.7,
+            "inliers": 244,
+            "total_good": 266,
+            "confidence": 0.917,
+            "scale_ratio": 0.996,
+            "reason": "ok"
+          },
+          "trace": [],
+          "gt_angle_err_deg": {
+            "dpan": 1.2,
+            "dtilt": -1.2
+          }
+        },
+        "C_slam_plus_ibvs": {
+          "feedforward_mode": "open_loop_no_slam",
+          "visual_servo": true,
+          "driver_mode": "angle_ibvs",
+          "fallback_used": false,
+          "initial_cmd": {
+            "pan": 25.3,
+            "tilt": 5.7
+          },
+          "final_ptz": {
+            "pan": 24.0,
+            "tilt": 6.6,
+            "zoom": 10.0
+          },
+          "elapsed_sec": 19.89,
+          "final_match": {
+            "ok": true,
+            "method": "sift_magsac",
+            "target_u": 1317.3,
+            "target_v": 730.8,
+            "err_u": -26.7,
+            "err_v": -29.2,
+            "err_px": 39.5,
+            "inliers": 502,
+            "total_good": 537,
+            "confidence": 0.935,
+            "scale_ratio": 1.003,
+            "reason": "ok"
+          },
+          "trace": [
+            {
+              "stage_zoom": 2.0,
+              "iter": 0,
+              "ptz_before": [
+                25.2,
+                5.6,
+                2.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1236.8,
+                "target_v": 664.9,
+                "err_u": -107.2,
+                "err_v": -95.1,
+                "err_px": 143.2,
+                "inliers": 311,
+                "total_good": 340,
+                "confidence": 0.915,
+                "scale_ratio": 1.007,
+                "reason": "ok"
+              },
+              "action": "angle_ibvs",
+              "delta_deg": [
+                -1.11,
+                1.01
+              ],
+              "ptz_after": [
+                24.1,
+                6.5,
+                2.0
+              ]
+            },
+            {
+              "stage_zoom": 2.0,
+              "iter": 1,
+              "ptz_before": [
+                24.1,
+                6.5,
+                2.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1329.5,
+                "target_v": 744.2,
+                "err_u": -14.5,
+                "err_v": -15.8,
+                "err_px": 21.5,
+                "inliers": 386,
+                "total_good": 406,
+                "confidence": 0.951,
+                "scale_ratio": 1.001,
+                "reason": "ok"
+              },
+              "action": "converged"
+            },
+            {
+              "stage_zoom": 5.0,
+              "iter": 0,
+              "ptz_before": [
+                24.1,
+                6.5,
+                5.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1312.5,
+                "target_v": 717.3,
+                "err_u": -31.5,
+                "err_v": -42.7,
+                "err_px": 53.1,
+                "inliers": 168,
+                "total_good": 191,
+                "confidence": 0.88,
+                "scale_ratio": 1.0,
+                "reason": "ok"
+              },
+              "action": "converged"
+            },
+            {
+              "stage_zoom": 10.0,
+              "iter": 0,
+              "ptz_before": [
+                24.1,
+                6.5,
+                10.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1281.6,
+                "target_v": 674.7,
+                "err_u": -62.4,
+                "err_v": -85.3,
+                "err_px": 105.7,
+                "inliers": 477,
+                "total_good": 513,
+                "confidence": 0.93,
+                "scale_ratio": 1.002,
+                "reason": "ok"
+              },
+              "action": "angle_ibvs",
+              "delta_deg": [
+                -0.13,
+                0.18
+              ],
+              "ptz_after": [
+                24.0,
+                6.6,
+                10.0
+              ]
+            },
+            {
+              "stage_zoom": 10.0,
+              "iter": 1,
+              "ptz_before": [
+                24.0,
+                6.6,
+                10.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1317.3,
+                "target_v": 730.8,
+                "err_u": -26.7,
+                "err_v": -29.2,
+                "err_px": 39.5,
+                "inliers": 502,
+                "total_good": 537,
+                "confidence": 0.935,
+                "scale_ratio": 1.003,
+                "reason": "ok"
+              },
+              "action": "sub_resolution_stop"
+            }
+          ],
+          "gt_angle_err_deg": {
+            "dpan": 0.0,
+            "dtilt": -0.2
+          }
+        },
+        "D_slam_plus_p2i": {
+          "feedforward_mode": "open_loop_no_slam",
+          "visual_servo": true,
+          "driver_mode": "point_to_image",
+          "fallback_used": false,
+          "initial_cmd": {
+            "pan": 25.3,
+            "tilt": 5.7
+          },
+          "final_ptz": {
+            "pan": 23.9,
+            "tilt": 6.7,
+            "zoom": 10.0
+          },
+          "elapsed_sec": 19.85,
+          "final_match": {
+            "ok": true,
+            "method": "sift_magsac",
+            "target_u": 1339.8,
+            "target_v": 748.7,
+            "err_u": -4.2,
+            "err_v": -11.3,
+            "err_px": 12.1,
+            "inliers": 584,
+            "total_good": 607,
+            "confidence": 0.962,
+            "scale_ratio": 1.001,
+            "reason": "ok"
+          },
+          "trace": [
+            {
+              "stage_zoom": 2.0,
+              "iter": 0,
+              "ptz_before": [
+                25.2,
+                5.7,
+                2.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1238.1,
+                "target_v": 681.4,
+                "err_u": -105.9,
+                "err_v": -78.6,
+                "err_px": 131.9,
+                "inliers": 424,
+                "total_good": 464,
+                "confidence": 0.914,
+                "scale_ratio": 1.008,
+                "reason": "ok"
+              },
+              "action": "point_to_image",
+              "delta_deg": [
+                -1.2,
+                0.9
+              ],
+              "ptz_after": [
+                24.0,
+                6.6,
+                2.0
+              ]
+            },
+            {
+              "stage_zoom": 2.0,
+              "iter": 1,
+              "ptz_before": [
+                24.0,
+                6.6,
+                2.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1337.1,
+                "target_v": 750.2,
+                "err_u": -6.9,
+                "err_v": -9.8,
+                "err_px": 12.0,
+                "inliers": 485,
+                "total_good": 522,
+                "confidence": 0.929,
+                "scale_ratio": 0.999,
+                "reason": "ok"
+              },
+              "action": "converged"
+            },
+            {
+              "stage_zoom": 5.0,
+              "iter": 0,
+              "ptz_before": [
+                24.0,
+                6.6,
+                5.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1329.6,
+                "target_v": 735.4,
+                "err_u": -14.4,
+                "err_v": -24.6,
+                "err_px": 28.5,
+                "inliers": 528,
+                "total_good": 580,
+                "confidence": 0.91,
+                "scale_ratio": 1.001,
+                "reason": "ok"
+              },
+              "action": "converged"
+            },
+            {
+              "stage_zoom": 10.0,
+              "iter": 0,
+              "ptz_before": [
+                24.0,
+                6.6,
+                10.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1315.9,
+                "target_v": 711.3,
+                "err_u": -28.1,
+                "err_v": -48.7,
+                "err_px": 56.2,
+                "inliers": 522,
+                "total_good": 550,
+                "confidence": 0.949,
+                "scale_ratio": 1.002,
+                "reason": "ok"
+              },
+              "action": "point_to_image",
+              "delta_deg": [
+                -0.1,
+                0.1
+              ],
+              "ptz_after": [
+                23.9,
+                6.7,
+                10.0
+              ]
+            },
+            {
+              "stage_zoom": 10.0,
+              "iter": 1,
+              "ptz_before": [
+                23.9,
+                6.7,
+                10.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1339.8,
+                "target_v": 748.7,
+                "err_u": -4.2,
+                "err_v": -11.3,
+                "err_px": 12.1,
+                "inliers": 584,
+                "total_good": 607,
+                "confidence": 0.962,
+                "scale_ratio": 1.001,
+                "reason": "ok"
+              },
+              "action": "converged"
+            }
+          ],
+          "gt_angle_err_deg": {
+            "dpan": -0.1,
+            "dtilt": -0.1
+          }
+        }
+      }
+    },
+    {
+      "name": "scene2_large_nav_error_off_frame",
+      "desc": "Large B2 slope/yaw error (yaw=-3.5, pitch=-3.2, roll=+3.5) + unmodeled residual (pan=-1.8, tilt=+1.4)",
+      "attitude_induced_shift_deg": [
+        3.86,
+        1.79
+      ],
+      "open_loop_bias_deg": [
+        2.06,
+        3.19
+      ],
+      "post_slam_residual_deg": [
+        -1.8,
+        1.4
+      ],
+      "cases": {
+        "A_open_loop": {
+          "feedforward_mode": "open_loop_no_slam",
+          "visual_servo": false,
+          "driver_mode": "none",
+          "initial_cmd": {
+            "pan": 26.06,
+            "tilt": 9.99
+          },
+          "final_ptz": {
+            "pan": 26.0,
+            "tilt": 9.9,
+            "zoom": 10.0
+          },
+          "elapsed_sec": 3.72,
+          "final_match": {
+            "ok": true,
+            "method": "sift_magsac",
+            "target_u": 537.0,
+            "target_v": 1973.3,
+            "err_u": -807.0,
+            "err_v": 1213.3,
+            "err_px": 1457.1,
+            "inliers": 87,
+            "total_good": 105,
+            "confidence": 0.829,
+            "scale_ratio": 0.966,
+            "reason": "ok"
+          },
+          "trace": [],
+          "gt_angle_err_deg": {
+            "dpan": 2.0,
+            "dtilt": 3.1
+          }
+        },
+        "B_slam_6dof_only": {
+          "feedforward_mode": "open_loop_no_slam",
+          "visual_servo": false,
+          "driver_mode": "none",
+          "initial_cmd": {
+            "pan": 22.2,
+            "tilt": 8.2
+          },
+          "final_ptz": {
+            "pan": 22.2,
+            "tilt": 8.2,
+            "zoom": 10.0
+          },
+          "elapsed_sec": 4.01,
+          "final_match": {
+            "ok": true,
+            "method": "sift_magsac",
+            "target_u": 1994.7,
+            "target_v": 1380.7,
+            "err_u": 650.7,
+            "err_v": 620.7,
+            "err_px": 899.3,
+            "inliers": 233,
+            "total_good": 248,
+            "confidence": 0.94,
+            "scale_ratio": 1.009,
+            "reason": "ok"
+          },
+          "trace": [],
+          "gt_angle_err_deg": {
+            "dpan": -1.8,
+            "dtilt": 1.4
+          }
+        },
+        "C_slam_plus_ibvs": {
+          "feedforward_mode": "open_loop_no_slam",
+          "visual_servo": true,
+          "driver_mode": "angle_ibvs",
+          "fallback_used": false,
+          "initial_cmd": {
+            "pan": 22.2,
+            "tilt": 8.2
+          },
+          "final_ptz": {
+            "pan": 23.8,
+            "tilt": 6.6,
+            "zoom": 10.0
+          },
+          "elapsed_sec": 24.03,
+          "final_match": {
+            "ok": true,
+            "method": "sift_magsac",
+            "target_u": 1387.6,
+            "target_v": 760.0,
+            "err_u": 43.6,
+            "err_v": -0.0,
+            "err_px": 43.6,
+            "inliers": 637,
+            "total_good": 679,
+            "confidence": 0.938,
+            "scale_ratio": 1.001,
+            "reason": "ok"
+          },
+          "trace": [
+            {
+              "stage_zoom": 2.0,
+              "iter": 0,
+              "ptz_before": [
+                22.2,
+                8.2,
+                2.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1487.8,
+                "target_v": 897.2,
+                "err_u": 143.8,
+                "err_v": 137.2,
+                "err_px": 198.8,
+                "inliers": 327,
+                "total_good": 364,
+                "confidence": 0.898,
+                "scale_ratio": 0.984,
+                "reason": "ok"
+              },
+              "action": "angle_ibvs",
+              "delta_deg": [
+                1.49,
+                -1.46
+              ],
+              "ptz_after": [
+                23.6,
+                6.7,
+                2.0
+              ]
+            },
+            {
+              "stage_zoom": 2.0,
+              "iter": 1,
+              "ptz_before": [
+                23.6,
+                6.7,
+                2.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1368.9,
+                "target_v": 768.9,
+                "err_u": 24.9,
+                "err_v": 8.9,
+                "err_px": 26.5,
+                "inliers": 413,
+                "total_good": 445,
+                "confidence": 0.928,
+                "scale_ratio": 0.997,
+                "reason": "ok"
+              },
+              "action": "converged"
+            },
+            {
+              "stage_zoom": 5.0,
+              "iter": 0,
+              "ptz_before": [
+                23.6,
+                6.7,
+                5.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1414.8,
+                "target_v": 782.5,
+                "err_u": 70.8,
+                "err_v": 22.5,
+                "err_px": 74.2,
+                "inliers": 194,
+                "total_good": 230,
+                "confidence": 0.843,
+                "scale_ratio": 0.994,
+                "reason": "ok"
+              },
+              "action": "angle_ibvs",
+              "delta_deg": [
+                0.29,
+                -0.1
+              ],
+              "ptz_after": [
+                23.8,
+                6.6,
+                5.0
+              ]
+            },
+            {
+              "stage_zoom": 5.0,
+              "iter": 1,
+              "ptz_before": [
+                23.8,
+                6.6,
+                5.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1365.4,
+                "target_v": 760.4,
+                "err_u": 21.4,
+                "err_v": 0.4,
+                "err_px": 21.4,
+                "inliers": 365,
+                "total_good": 400,
+                "confidence": 0.912,
+                "scale_ratio": 0.998,
+                "reason": "ok"
+              },
+              "action": "converged"
+            },
+            {
+              "stage_zoom": 10.0,
+              "iter": 0,
+              "ptz_before": [
+                23.8,
+                6.6,
+                10.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1410.1,
+                "target_v": 765.0,
+                "err_u": 66.1,
+                "err_v": 5.0,
+                "err_px": 66.3,
+                "inliers": 400,
+                "total_good": 416,
+                "confidence": 0.962,
+                "scale_ratio": 1.0,
+                "reason": "ok"
+              },
+              "action": "angle_ibvs",
+              "delta_deg": [
+                0.14,
+                -0.01
+              ],
+              "ptz_after": [
+                23.8,
+                6.6,
+                10.0
+              ]
+            },
+            {
+              "stage_zoom": 10.0,
+              "iter": 1,
+              "ptz_before": [
+                23.8,
+                6.6,
+                10.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1390.8,
+                "target_v": 760.7,
+                "err_u": 46.8,
+                "err_v": 0.7,
+                "err_px": 46.8,
+                "inliers": 580,
+                "total_good": 608,
+                "confidence": 0.954,
+                "scale_ratio": 1.0,
+                "reason": "ok"
+              },
+              "action": "angle_ibvs",
+              "delta_deg": [
+                0.1,
+                -0.0
+              ],
+              "ptz_after": [
+                23.8,
+                6.6,
+                10.0
+              ]
+            },
+            {
+              "stage_zoom": 10.0,
+              "iter": 2,
+              "ptz_before": [
+                23.8,
+                6.6,
+                10.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1387.6,
+                "target_v": 760.0,
+                "err_u": 43.6,
+                "err_v": -0.0,
+                "err_px": 43.6,
+                "inliers": 637,
+                "total_good": 679,
+                "confidence": 0.938,
+                "scale_ratio": 1.001,
+                "reason": "ok"
+              },
+              "action": "sub_resolution_stop"
+            }
+          ],
+          "gt_angle_err_deg": {
+            "dpan": -0.2,
+            "dtilt": -0.2
+          }
+        },
+        "D_slam_plus_p2i": {
+          "feedforward_mode": "open_loop_no_slam",
+          "visual_servo": true,
+          "driver_mode": "point_to_image",
+          "fallback_used": false,
+          "initial_cmd": {
+            "pan": 22.2,
+            "tilt": 8.2
+          },
+          "final_ptz": {
+            "pan": 23.9,
+            "tilt": 6.6,
+            "zoom": 10.0
+          },
+          "elapsed_sec": 19.99,
+          "final_match": {
+            "ok": true,
+            "method": "sift_magsac",
+            "target_u": 1358.1,
+            "target_v": 767.1,
+            "err_u": 14.1,
+            "err_v": 7.1,
+            "err_px": 15.8,
+            "inliers": 578,
+            "total_good": 611,
+            "confidence": 0.946,
+            "scale_ratio": 1.001,
+            "reason": "ok"
+          },
+          "trace": [
+            {
+              "stage_zoom": 2.0,
+              "iter": 0,
+              "ptz_before": [
+                22.2,
+                8.1,
+                2.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1486.7,
+                "target_v": 881.4,
+                "err_u": 142.7,
+                "err_v": 121.4,
+                "err_px": 187.4,
+                "inliers": 453,
+                "total_good": 481,
+                "confidence": 0.942,
+                "scale_ratio": 0.986,
+                "reason": "ok"
+              },
+              "action": "point_to_image",
+              "delta_deg": [
+                1.6,
+                -1.4
+              ],
+              "ptz_after": [
+                23.8,
+                6.7,
+                2.0
+              ]
+            },
+            {
+              "stage_zoom": 2.0,
+              "iter": 1,
+              "ptz_before": [
+                23.8,
+                6.7,
+                2.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1358.2,
+                "target_v": 769.3,
+                "err_u": 14.2,
+                "err_v": 9.3,
+                "err_px": 17.0,
+                "inliers": 515,
+                "total_good": 557,
+                "confidence": 0.925,
+                "scale_ratio": 0.996,
+                "reason": "ok"
+              },
+              "action": "converged"
+            },
+            {
+              "stage_zoom": 5.0,
+              "iter": 0,
+              "ptz_before": [
+                23.8,
+                6.7,
+                5.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1377.1,
+                "target_v": 780.2,
+                "err_u": 33.1,
+                "err_v": 20.2,
+                "err_px": 38.8,
+                "inliers": 507,
+                "total_good": 560,
+                "confidence": 0.905,
+                "scale_ratio": 1.0,
+                "reason": "ok"
+              },
+              "action": "converged"
+            },
+            {
+              "stage_zoom": 10.0,
+              "iter": 0,
+              "ptz_before": [
+                23.8,
+                6.7,
+                10.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1407.9,
+                "target_v": 798.6,
+                "err_u": 63.9,
+                "err_v": 38.6,
+                "err_px": 74.7,
+                "inliers": 561,
+                "total_good": 585,
+                "confidence": 0.959,
+                "scale_ratio": 1.001,
+                "reason": "ok"
+              },
+              "action": "point_to_image",
+              "delta_deg": [
+                0.1,
+                -0.1
+              ],
+              "ptz_after": [
+                23.9,
+                6.6,
+                10.0
+              ]
+            },
+            {
+              "stage_zoom": 10.0,
+              "iter": 1,
+              "ptz_before": [
+                23.9,
+                6.6,
+                10.0
+              ],
+              "match": {
+                "ok": true,
+                "method": "sift_magsac",
+                "target_u": 1358.1,
+                "target_v": 767.1,
+                "err_u": 14.1,
+                "err_v": 7.1,
+                "err_px": 15.8,
+                "inliers": 578,
+                "total_good": 611,
+                "confidence": 0.946,
+                "scale_ratio": 1.001,
+                "reason": "ok"
+              },
+              "action": "converged"
+            }
+          ],
+          "gt_angle_err_deg": {
+            "dpan": -0.1,
+            "dtilt": -0.2
+          }
+        }
+      }
+    }
+  ]
+}

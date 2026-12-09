@@ -1,0 +1,64 @@
+{
+  "target_name": "industrial_valve_target",
+  "created_at": "2026-12-09 11:36:34",
+  "ref_slam_pose": {
+    "x": -0.3026968240737915,
+    "y": -0.22969187796115875,
+    "z": -0.5331792831420898,
+    "q_x": -0.007606436177531928,
+    "q_y": -0.010976012013583976,
+    "q_z": -0.007633396783722788,
+    "q_w": 0.9998816932730077,
+    "roll_deg": -0.8622,
+    "pitch_deg": -1.2644,
+    "yaw_deg": -0.8653
+  },
+  "ref_ptz": {
+    "pan": 24.0,
+    "tilt": 6.8,
+    "target_zoom": 10.0
+  },
+  "estimated_depth_m": null,
+  "target_map_xyz": null,
+  "stages": [
+    {
+      "zoom": 2.0,
+      "zoom_cmd": 2.0,
+      "pan": 23.9,
+      "tilt": 6.7,
+      "image_file": "ref_z2.0x.jpg",
+      "image_width": 2688,
+      "image_height": 1520,
+      "ref_point_px": [
+        1344.0,
+        760.0
+      ]
+    },
+    {
+      "zoom": 5.0,
+      "zoom_cmd": 5.0,
+      "pan": 23.9,
+      "tilt": 6.7,
+      "image_file": "ref_z5.0x.jpg",
+      "image_width": 2688,
+      "image_height": 1520,
+      "ref_point_px": [
+        1344.0,
+        760.0
+      ]
+    },
+    {
+      "zoom": 10.0,
+      "zoom_cmd": 10.0,
+      "pan": 23.9,
+      "tilt": 6.7,
+      "image_file": "ref_z10.0x.jpg",
+      "image_width": 2688,
+      "image_height": 1520,
+      "ref_point_px": [
+        1344.0,
+        760.0
+      ]
+    }
+  ]
+}
