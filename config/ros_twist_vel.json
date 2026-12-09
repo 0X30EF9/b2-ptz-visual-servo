@@ -22,6 +22,7 @@
     "cmd_topic": "/ptz/cmd_vel",
     "cmd_msg_type": "twist",
     "angle_unit": "deg",
+    "state_max_age_sec": 2.0,
     "move_tolerance_deg": 0.25,
     "move_timeout_sec": 12.0,
     "settle_after_move_sec": 0.5,

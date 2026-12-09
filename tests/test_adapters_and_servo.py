@@ -153,6 +153,57 @@ class TestGenericServoAndRosCompatibility(unittest.TestCase):
             self.assertLess(abs(pan_diff_deg(meta["final_ptz"]["pan"], 30.0)), 0.3)
             self.assertLess(abs(meta["final_ptz"]["tilt"] - 5.0), 0.3)
 
+    def test_yaw_feedforward_against_uncompensated_capture(self) -> None:
+        focal_curve = {"1.0": [600.0, 600.0], "2.0": [1200.0, 1200.0]}
+        cfg = {
+            "extrinsics": {"base_to_gimbal_translation_m": [0, 0, 0]},
+            "camera": {"focal_curve_px": focal_curve},
+            "servo": {"work_scale": 1.0},
+        }
+        sim = SyntheticCameraAndGimbal(focal_curve)
+        ctrl = SlamVisualServoController(sim, sim, cfg)
+        reference_pose = SlamPose6DoF(0, 0, 0, 0, 0, 0, 1)
+        yaw_change_deg = 6.0
+        half_yaw = math.radians(yaw_change_deg) / 2
+        rotated_pose = SlamPose6DoF(0, 0, 0, 0, 0, math.sin(half_yaw), math.cos(half_yaw))
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl.teach_target(Path(td), "gauge", reference_pose, sim.pan, sim.tilt, zoom_stages=[2.0])
+            # A base turning left requires the camera to turn right to keep viewing the same gauge.
+            sim.gt_pan += yaw_change_deg
+            _, baseline = ctrl.aim_and_capture(Path(td), rotated_pose, slam_mode="none", enable_visual_servo=False)
+            _, compensated = ctrl.aim_and_capture(
+                Path(td), rotated_pose, slam_mode="attitude_only", enable_visual_servo=False,
+            )
+
+        self.assertEqual(baseline["feedforward_mode"], "open_loop_no_slam")
+        self.assertEqual(compensated["feedforward_mode"], "slam_6dof_attitude_only")
+        self.assertTrue(baseline["final_match"]["ok"])
+        self.assertTrue(compensated["final_match"]["ok"])
+        expected_err_px = focal_curve["2.0"][0] * math.tan(math.radians(yaw_change_deg))
+        self.assertAlmostEqual(baseline["final_match"]["err_px"], expected_err_px, delta=4)
+        self.assertLess(compensated["final_match"]["err_px"], 2.0)
+
+    def test_single_one_x_stage_resets_zoom_for_teaching_and_capture(self) -> None:
+        focal_curve = {"1.0": [600.0, 600.0], "4.0": [2400.0, 2400.0]}
+        sim = SyntheticCameraAndGimbal(focal_curve)
+        ctrl = SlamVisualServoController(sim, sim, {"camera": {"focal_curve_px": focal_curve}})
+        pose = SlamPose6DoF(0, 0, 0, 0, 0, 0, 1)
+        reference = sim.grab_bgr_image()
+        with tempfile.TemporaryDirectory() as td:
+            sim.move_to_position(sim.pan, sim.tilt, zoom=4.0)
+            spec = ctrl.teach_target(Path(td), "gauge", pose, sim.pan, sim.tilt, zoom_stages=[1.0])
+            self.assertEqual(spec["stages"][0]["zoom"], 1.0)
+            self.assertEqual(sim.get_position().zoom, 1.0)
+            for visual_servo in (False, True):
+                with self.subTest(visual_servo=visual_servo):
+                    sim.move_to_position(sim.pan, sim.tilt, zoom=4.0)
+                    frame, meta = ctrl.aim_and_capture(
+                        Path(td), pose, slam_mode="none", enable_visual_servo=visual_servo,
+                    )
+                    self.assertEqual(meta["final_ptz"]["zoom"], 1.0)
+                    np.testing.assert_array_equal(frame, reference)
+
 
 if __name__ == "__main__":
     unittest.main()

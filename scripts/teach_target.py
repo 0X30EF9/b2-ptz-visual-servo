@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
 from ptz_visual_servo.adapters import build_adapters
@@ -28,16 +29,19 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    bundle = build_adapters(cfg, node_name="ptz_vs_teach")
-    orig = bundle.ptz.get_position()
-    try:
+    with ExitStack() as cleanup:
+        bundle = build_adapters(cfg, node_name="ptz_vs_teach")
+        cleanup.callback(bundle.close)
         snap = bundle.pose.get_snapshot() if args.allow_moving else bundle.pose.assert_idle()
+        orig = bundle.ptz.get_position()
         pan = orig.pan if args.pan is None else args.pan
         tilt = orig.tilt if args.tilt is None else args.tilt
         zooms = [float(x.strip()) for x in args.zooms.split(",") if x.strip()]
         ctrl = SlamVisualServoController(bundle.ptz, bundle.image, cfg)
+        cleanup.enter_context(bundle.restore_position(orig))
         spec = ctrl.teach_target(
-            Path(args.out_dir), args.name, snap.pose, pan, tilt, zooms, estimated_depth_m=args.depth
+            Path(args.out_dir), args.name, snap.pose, pan, tilt, zooms,
+            estimated_depth_m=args.depth, frame_id=snap.frame_id,
         )
         if args.register:
             if snap.nav_target is not None:
@@ -50,13 +54,10 @@ def main() -> None:
                 RegistryEntry(
                     point_id=args.name,
                     spec_dir=str(Path(args.out_dir).resolve()),
-                    fingerprint=PointFingerprint(nx, ny, nyaw, pan, tilt, max(zooms)),
+                    fingerprint=PointFingerprint(nx, ny, nyaw, pan, tilt, max(zooms), snap.frame_id),
                 )
             )
         print(json.dumps(spec, indent=2, ensure_ascii=False))
-    finally:
-        bundle.ptz.move_to_position(orig.pan, orig.tilt, zoom=orig.zoom, tolerance_deg=0.2)
-        bundle.close()
 
 
 if __name__ == "__main__":

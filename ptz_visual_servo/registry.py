@@ -29,9 +29,10 @@ class PointFingerprint:
     pan_cmd: float
     tilt_cmd: float
     zoom_cmd: float
+    frame_id: str = ""
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "nav_x": round(self.nav_x, 4),
             "nav_y": round(self.nav_y, 4),
             "nav_yaw_deg": round(self.nav_yaw_deg, 3),
@@ -39,6 +40,9 @@ class PointFingerprint:
             "tilt_cmd": round(self.tilt_cmd, 2),
             "zoom_cmd": round(self.zoom_cmd, 2),
         }
+        if self.frame_id:
+            data["frame_id"] = self.frame_id
+        return data
 
     @classmethod
     def from_dict(cls, d: dict) -> "PointFingerprint":
@@ -49,6 +53,7 @@ class PointFingerprint:
             pan_cmd=float(d["pan_cmd"]),
             tilt_cmd=float(d["tilt_cmd"]),
             zoom_cmd=float(d["zoom_cmd"]),
+            frame_id=str(d.get("frame_id") or ""),
         )
 
 
@@ -120,6 +125,8 @@ class PointFingerprintRegistry:
 
         for entry in self.entries:
             fp = entry.fingerprint
+            if fp.frame_id and query.frame_id and query.frame_id != fp.frame_id:
+                continue
             d_pos = math.hypot(query.nav_x - fp.nav_x, query.nav_y - fp.nav_y)
             d_yaw = abs(wrap_deg_180(query.nav_yaw_deg - fp.nav_yaw_deg))
             d_pan = abs(pan_diff_deg(query.pan_cmd, fp.pan_cmd))

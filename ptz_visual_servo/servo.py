@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -21,7 +22,8 @@ from .geometry import (
     pixel_error_to_ptz_delta,
     wrap_deg_360,
 )
-from .interfaces import ImageProvider, PtzActuator
+from .interfaces import ImageProvider, PtzActuator, PtzState
+from .storage import template_generation, write_image
 from .vision import MatchResult, VisualLocalizer
 
 
@@ -59,6 +61,12 @@ class SlamVisualServoController:
             return "angle_ibvs"
         return mode
 
+    def _move_for_stage(self, pan: float, tilt: float, zoom: float) -> PtzState:
+        state = self.ptz.move_to_position(pan, tilt, zoom=zoom, tolerance_deg=self.move_tol_deg)
+        if not math.isclose(state.zoom, zoom, rel_tol=0, abs_tol=0.15):
+            raise RuntimeError(f"Zoom feedback {state.zoom}x does not match requested {zoom}x")
+        return state
+
     def teach_target(
         self,
         save_dir: Path,
@@ -70,34 +78,12 @@ class SlamVisualServoController:
         *,
         estimated_depth_m: Optional[float] = None,
         target_map_xyz: Optional[Sequence[float]] = None,
+        frame_id: Optional[str] = None,
     ) -> dict:
         """Capture single- or multi-zoom reference templates at the ground-truth PTZ angle."""
         save_dir = Path(save_dir)
         save_dir.mkdir(parents=True, exist_ok=True)
-        stages_meta = []
         sorted_zooms = sorted(float(v) for v in (zoom_stages or [1.0]))
-
-        for z in sorted_zooms:
-            state = self.ptz.move_to_position(
-                ref_pan, ref_tilt, zoom=z if len(sorted_zooms) > 1 or z > 1.0 else None, tolerance_deg=self.move_tol_deg
-            )
-            img = self.image.grab_bgr_image()
-            fname = f"ref_z{z:.1f}x.jpg"
-            cv2.imwrite(str(save_dir / fname), img)
-            h, w = img.shape[:2]
-            stages_meta.append(
-                {
-                    "zoom": round(state.zoom, 2),
-                    "zoom_cmd": round(z, 2),
-                    "pan": round(state.pan, 2),
-                    "tilt": round(state.tilt, 2),
-                    "image_file": fname,
-                    "image_width": w,
-                    "image_height": h,
-                    "ref_point_px": [w / 2.0, h / 2.0],
-                }
-            )
-
         spec = {
             "target_name": target_name,
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -109,9 +95,28 @@ class SlamVisualServoController:
             },
             "estimated_depth_m": estimated_depth_m,
             "target_map_xyz": list(target_map_xyz) if target_map_xyz is not None else None,
-            "stages": stages_meta,
+            "stages": [],
         }
-        (save_dir / "target_spec.json").write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
+        if frame_id:
+            spec["frame_id"] = frame_id
+        with template_generation(save_dir) as (images, manifest):
+            for index, z in enumerate(sorted_zooms):
+                state = self._move_for_stage(ref_pan, ref_tilt, z)
+                img = self.image.grab_bgr_image()
+                fname = f"{index:02d}_ref_z{z:.1f}x.jpg"
+                write_image(images / fname, img)
+                h, w = img.shape[:2]
+                spec["stages"].append({
+                    "zoom": round(state.zoom, 2),
+                    "zoom_cmd": round(z, 2),
+                    "pan": round(state.pan, 2),
+                    "tilt": round(state.tilt, 2),
+                    "image_file": (Path(images.name) / fname).as_posix(),
+                    "image_width": w,
+                    "image_height": h,
+                    "ref_point_px": [w / 2.0, h / 2.0],
+                })
+            manifest.write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
         return spec
 
     def compute_slam_feedforward(
@@ -149,10 +154,25 @@ class SlamVisualServoController:
         initial_ptz_bias_deg: Tuple[float, float] = (0.0, 0.0),
         camera_roll_override_deg: Optional[float] = None,
         override_depth_m: Optional[float] = None,
+        frame_id: Optional[str] = None,
+        source_frame: Optional[str] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         spec_dir = Path(spec_dir)
         spec = json.loads((spec_dir / "target_spec.json").read_text(encoding="utf-8"))
+        if slam_mode != "none" and frame_id:
+            reference_frame = spec.get("frame_id")
+            if reference_frame and reference_frame != frame_id:
+                raise ValueError(f"Reference frame {reference_frame!r} differs from current frame {frame_id!r}")
+            if not reference_frame and source_frame and source_frame != frame_id:
+                raise ValueError(
+                    f"Legacy reference has no frame_id; current pose was transformed from {source_frame!r} "
+                    f"to {frame_id!r}. Verify the reference frame or re-teach in {frame_id!r}."
+                )
         stages = sorted(spec["stages"], key=lambda s: float(s["zoom_cmd"]))
+        for stage in stages:
+            zoom_cmd = float(stage["zoom_cmd"])
+            if not math.isclose(float(stage.get("zoom", zoom_cmd)), zoom_cmd, rel_tol=0, abs_tol=0.15):
+                raise ValueError(f"Re-teach {stage['image_file']}: recorded zoom differs from {zoom_cmd}x")
         final_stage = stages[-1]
         final_ref_img = cv2.imread(str(spec_dir / final_stage["image_file"]))
         if final_ref_img is None:
@@ -175,10 +195,7 @@ class SlamVisualServoController:
 
         if not enable_visual_servo:
             target_zoom = float(final_stage["zoom_cmd"])
-            st = self.ptz.move_to_position(
-                start_pan, start_tilt, zoom=target_zoom if target_zoom > 1.0 or len(stages) > 1 else None,
-                tolerance_deg=self.move_tol_deg,
-            )
+            st = self._move_for_stage(start_pan, start_tilt, target_zoom)
             final_img = self.image.grab_bgr_image()
             final_match = self.localizer.locate_target(
                 final_ref_img, final_img, tuple(final_stage["ref_point_px"])
@@ -192,6 +209,7 @@ class SlamVisualServoController:
                 "final_ptz": {"pan": round(st.pan, 2), "tilt": round(st.tilt, 2), "zoom": round(st.zoom, 2)},
                 "elapsed_sec": round(elapsed, 2),
                 "final_match": _match_to_dict(final_match),
+                "outcome": _capture_outcome(final_match, self.converge_px_high, require_alignment=False),
                 "trace": trace,
             }
             return final_img, meta
@@ -208,10 +226,7 @@ class SlamVisualServoController:
             is_final_stage = stage_idx == len(stages) - 1
             conv_px = self.converge_px_high if is_final_stage else self.converge_px_low
 
-            st = self.ptz.move_to_position(
-                cur_pan, cur_tilt, zoom=z_cmd if len(stages) > 1 or z_cmd > 1.0 else None,
-                tolerance_deg=self.move_tol_deg,
-            )
+            st = self._move_for_stage(cur_pan, cur_tilt, z_cmd)
             cur_pan, cur_tilt = st.pan, st.tilt
             last_state = st
 
@@ -307,20 +322,41 @@ class SlamVisualServoController:
             },
             "elapsed_sec": round(elapsed, 2),
             "final_match": _match_to_dict(final_match),
+            "outcome": _capture_outcome(final_match, self.converge_px_high, require_alignment=True),
             "trace": trace,
         }
         return last_img, meta
+
+
+def _capture_outcome(match: MatchResult, tolerance_px: float, *, require_alignment: bool) -> Dict[str, Any]:
+    within_tolerance = match.err_px <= tolerance_px if match.ok else None
+    if not require_alignment:
+        status = "captured"
+    elif not match.ok:
+        status = "target_not_found"
+    elif within_tolerance:
+        status = "aligned"
+    else:
+        status = "out_of_tolerance"
+    return {
+        "ok": not require_alignment or within_tolerance is True,
+        "captured": True,
+        "localized": match.ok,
+        "within_tolerance": within_tolerance,
+        "tolerance_px": tolerance_px,
+        "status": status,
+    }
 
 
 def _match_to_dict(m: MatchResult) -> Dict[str, Any]:
     return {
         "ok": m.ok,
         "method": m.method,
-        "target_u": round(m.target_u, 1),
-        "target_v": round(m.target_v, 1),
-        "err_u": round(m.err_u, 1),
-        "err_v": round(m.err_v, 1),
-        "err_px": round(m.err_px, 1),
+        "target_u": round(m.target_u, 1) if m.ok else None,
+        "target_v": round(m.target_v, 1) if m.ok else None,
+        "err_u": round(m.err_u, 1) if m.ok else None,
+        "err_v": round(m.err_v, 1) if m.ok else None,
+        "err_px": round(m.err_px, 1) if m.ok else None,
         "inliers": m.inliers,
         "total_good": m.total_good,
         "confidence": round(m.confidence, 3),

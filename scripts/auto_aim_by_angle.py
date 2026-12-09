@@ -6,9 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from contextlib import ExitStack
 from pathlib import Path
-
-import cv2
 
 from ptz_visual_servo.adapters import build_adapters
 from ptz_visual_servo.geometry import (
@@ -18,6 +17,7 @@ from ptz_visual_servo.geometry import (
 )
 from ptz_visual_servo.registry import PointFingerprint, PointFingerprintRegistry
 from ptz_visual_servo.servo import SlamVisualServoController
+from ptz_visual_servo.storage import write_image
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,13 +37,13 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    bundle = build_adapters(cfg, node_name="ptz_vs_auto_aim")
-    orig = bundle.ptz.get_position()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
 
-    try:
+    with ExitStack() as cleanup:
+        bundle = build_adapters(cfg, node_name="ptz_vs_auto_aim")
+        cleanup.callback(bundle.close)
         snap = bundle.pose.get_snapshot() if args.allow_moving else bundle.pose.assert_idle()
         cur_pose = snap.pose
         if snap.nav_target is not None:
@@ -61,6 +61,7 @@ def main() -> None:
             pan_cmd=args.pan,
             tilt_cmd=args.tilt,
             zoom_cmd=args.zoom,
+            frame_id=snap.frame_id,
         )
         registry = PointFingerprintRegistry(Path(args.registry))
         hit = registry.lookup(query)
@@ -68,14 +69,19 @@ def main() -> None:
         if hit is not None:
             entry, metrics = hit
             ctrl = SlamVisualServoController(bundle.ptz, bundle.image, cfg)
+            if args.restore:
+                cleanup.enter_context(bundle.restore_position())
             img, meta = ctrl.aim_and_capture(
                 Path(entry.spec_dir),
                 cur_pose,
                 slam_mode="attitude_only",
                 enable_visual_servo=True,
                 driver_mode=args.driver,
+                frame_id=snap.frame_id,
+                source_frame=snap.meta.get("source_frame"),
             )
             result = {
+                **meta["outcome"],
                 "route": "registry_hit_visual_servo",
                 "matched_point_id": entry.point_id,
                 "fingerprint_metrics": metrics,
@@ -94,9 +100,13 @@ def main() -> None:
                 )
                 mode_label = "fallback_slam_6dof_attitude_only"
 
+            if args.restore:
+                cleanup.enter_context(bundle.restore_position())
             st = bundle.ptz.move_to_position(corr_pan, corr_tilt, zoom=args.zoom)
             img = bundle.image.grab_bgr_image()
             result = {
+                "ok": True, "status": "captured", "captured": True,
+                "localized": None, "within_tolerance": None,
                 "route": mode_label,
                 "query_fingerprint": query.to_dict(),
                 "nominal_cmd": {"pan": args.pan, "tilt": args.tilt, "zoom": args.zoom},
@@ -105,14 +115,12 @@ def main() -> None:
             }
 
         img_path = out_dir / f"auto_{ts}.jpg"
-        cv2.imwrite(str(img_path), img)
+        write_image(img_path, img)
         result["saved_image"] = str(img_path)
         (out_dir / f"auto_{ts}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
         print(json.dumps(result, indent=2, ensure_ascii=False))
-    finally:
-        if args.restore:
-            bundle.ptz.move_to_position(orig.pan, orig.tilt, zoom=orig.zoom, tolerance_deg=0.2)
-        bundle.close()
+        if not result["ok"]:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

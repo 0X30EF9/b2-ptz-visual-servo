@@ -94,14 +94,22 @@ class PtzRosClient:
         tol = self.default_tol if tolerance_deg is None else float(tolerance_deg)
 
         cur_before = self.get_position()
-        zoom_changed = zoom is not None and abs(float(zoom) - cur_before.zoom) > 0.12
+        target_zoom = None if zoom is None else max(1.0, min(25.0, float(zoom)))
+        zoom_changed = target_zoom is not None and abs(target_zoom - cur_before.zoom) > 0.12
+
+        def at_target(state: PtzState) -> bool:
+            return (
+                abs(pan_diff_deg(state.pan, target_pan)) <= tol
+                and abs(state.tilt - target_tilt) <= tol
+                and (target_zoom is None or abs(state.zoom - target_zoom) <= 0.15)
+            )
 
         def _send_and_wait() -> Tuple[bool, PtzState]:
             req = MoveToPtzPosition.Request()
             req.pan = target_pan
             req.tilt = target_tilt
-            if zoom is not None:
-                req.zoom = max(1.0, min(25.0, float(zoom)))
+            if target_zoom is not None:
+                req.zoom = target_zoom
                 req.set_zoom = True
             else:
                 req.zoom = 1.0
@@ -114,22 +122,27 @@ class PtzRosClient:
             last_state = cur_before
             while time.monotonic() < deadline:
                 last_state = self.get_position()
-                err_p = abs(pan_diff_deg(last_state.pan, target_pan))
-                err_t = abs(last_state.tilt - target_tilt)
-                ok_z = (zoom is None) or (abs(last_state.zoom - float(zoom)) <= 0.15)
-                if err_p <= tol and err_t <= tol and ok_z:
+                if at_target(last_state):
                     return True, last_state
-                time.sleep(0.2)
+                time.sleep(max(0.0, min(0.2, deadline - time.monotonic())))
             return False, last_state
 
         arrived, state = _send_and_wait()
         if not arrived and retry_once:
             arrived, state = _send_and_wait()
+        if not arrived:
+            raise TimeoutError(
+                f"PTZ move timed out before reaching pan={target_pan:g}, tilt={target_tilt:g}, "
+                f"zoom={target_zoom}; last feedback {state}"
+            )
 
         wait_s = settle_sec if settle_sec is not None else (self.settle_zoom if zoom_changed else self.settle_move)
         if wait_s > 0:
             time.sleep(wait_s)
-        return self.get_position()
+        state = self.get_position()
+        if not at_target(state):
+            raise RuntimeError(f"PTZ outside requested tolerance after settling: {state}")
+        return state
 
     def point_to_image(
         self,

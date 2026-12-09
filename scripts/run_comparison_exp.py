@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import cv2
@@ -18,26 +19,10 @@ from ptz_visual_servo.geometry import (
     perturb_slam_pose,
 )
 from ptz_visual_servo.servo import SlamVisualServoController
+from ptz_visual_servo.storage import write_image
 from ptz_visual_servo.vision import MatchResult, draw_annotated_frame, make_comparison_grid
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-
-
-def to_match_obj(d: dict) -> MatchResult:
-    return MatchResult(
-        ok=bool(d["ok"]),
-        method=str(d["method"]),
-        target_u=float(d["target_u"]),
-        target_v=float(d["target_v"]),
-        err_u=float(d["err_u"]),
-        err_v=float(d["err_v"]),
-        err_px=float(d["err_px"]),
-        inliers=int(d["inliers"]),
-        total_good=int(d["total_good"]),
-        confidence=float(d.get("confidence", 0.0)),
-        scale_ratio=float(d.get("scale_ratio", 1.0)),
-        reason=str(d.get("reason", "")),
-    )
 
 
 def run_benchmark(
@@ -48,30 +33,33 @@ def run_benchmark(
     zoom_stages: list[float],
 ) -> Path:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    bundle = build_adapters(cfg, node_name="ptz_vs_benchmark")
-    snap = bundle.pose.assert_idle()
-    live_pose = snap.pose
-
     run_id = time.strftime("exp_%Y%m%d_%H%M%S")
     run_dir = out_root / run_id
     spec_dir = run_dir / "reference"
-    run_dir.mkdir(parents=True, exist_ok=True)
 
-    orig = bundle.ptz.get_position()
-    extrinsics = GimbalExtrinsics.from_dict(cfg.get("extrinsics", {}))
-    ctrl = SlamVisualServoController(bundle.ptz, bundle.image, cfg)
+    with ExitStack() as cleanup:
+        bundle = build_adapters(cfg, node_name="ptz_vs_benchmark")
+        cleanup.callback(bundle.close)
+        snap = bundle.pose.assert_idle()
+        live_pose = snap.pose
+        run_dir.mkdir(parents=True, exist_ok=True)
+        orig = bundle.ptz.get_position()
+        extrinsics = GimbalExtrinsics.from_dict(cfg.get("extrinsics", {}))
+        ctrl = SlamVisualServoController(bundle.ptz, bundle.image, cfg)
 
-    summary = {
-        "run_id": run_id,
-        "config": str(cfg_path),
-        "live_slam_pose": live_pose.to_dict(),
-        "initial_ptz": {"pan": orig.pan, "tilt": orig.tilt, "zoom": orig.zoom},
-        "target_gt_ptz": {"pan": target_pan, "tilt": target_tilt, "zoom_stages": zoom_stages},
-        "scenarios": [],
-    }
+        summary = {
+            "run_id": run_id,
+            "experiment_type": "stationary_injected_pointing_bias",
+            "config": str(cfg_path),
+            "live_slam_pose": live_pose.to_dict(),
+            "initial_ptz": {"pan": orig.pan, "tilt": orig.tilt, "zoom": orig.zoom},
+            "target_gt_ptz": {"pan": target_pan, "tilt": target_tilt, "zoom_stages": zoom_stages},
+            "scenarios": [],
+        }
 
-    try:
-        spec = ctrl.teach_target(spec_dir, "benchmark_target", live_pose, target_pan, target_tilt, zoom_stages)
+        cleanup.enter_context(bundle.restore_position(orig))
+        spec = ctrl.teach_target(spec_dir, "benchmark_target", live_pose, target_pan, target_tilt, zoom_stages,
+                                 frame_id=snap.frame_id)
         ref_high_stage = sorted(spec["stages"], key=lambda s: float(s["zoom_cmd"]))[-1]
         ref_high_img = cv2.imread(str(spec_dir / ref_high_stage["image_file"]))
         ref_high_ann = draw_annotated_frame(
@@ -79,7 +67,7 @@ def run_benchmark(
             f"Ground Truth Reference ({ref_high_stage['zoom']:.1f}x)",
             f"pan={ref_high_stage['pan']:.2f}, tilt={ref_high_stage['tilt']:.2f}",
         )
-        cv2.imwrite(str(run_dir / "ref_ground_truth_annotated.jpg"), ref_high_ann)
+        write_image(run_dir / "ref_ground_truth_annotated.jpg", ref_high_ann)
 
         scenarios = [
             {
@@ -123,19 +111,19 @@ def run_benchmark(
 
             cases = [
                 ("A_open_loop", "A. Open-Loop (Baseline)", {"slam_mode": "none", "enable_visual_servo": False, "initial_ptz_bias_deg": open_loop_bias}),
-                ("B_slam_6dof_only", "B. SLAM 6DoF Feedforward Only (No Depth)", {"slam_mode": "none", "enable_visual_servo": False, "initial_ptz_bias_deg": after_slam_bias}),
-                ("C_slam_plus_ibvs", "C. SLAM + RGB Visual Servo (angle_ibvs)", {"slam_mode": "none", "enable_visual_servo": True, "driver_mode": "angle_ibvs", "initial_ptz_bias_deg": after_slam_bias, "camera_roll_override_deg": 0.0}),
+                ("B_slam_6dof_only", "B. Injected residual", {"slam_mode": "none", "enable_visual_servo": False, "initial_ptz_bias_deg": after_slam_bias}),
+                ("C_slam_plus_ibvs", "C. Injected residual + angle IBVS", {"slam_mode": "none", "enable_visual_servo": True, "driver_mode": "angle_ibvs", "initial_ptz_bias_deg": after_slam_bias, "camera_roll_override_deg": 0.0}),
             ]
             if bundle.ptz.supports_point_to_image():
                 cases.append(
-                    ("D_slam_plus_p2i", "D. SLAM + RGB Visual Servo (point_to_image)", {"slam_mode": "none", "enable_visual_servo": True, "driver_mode": "point_to_image", "initial_ptz_bias_deg": after_slam_bias})
+                    ("D_slam_plus_p2i", "D. Injected residual + point to image", {"slam_mode": "none", "enable_visual_servo": True, "driver_mode": "point_to_image", "initial_ptz_bias_deg": after_slam_bias})
                 )
 
             grid_panels = []
             for key, label, kwargs in cases:
                 bundle.pose.assert_idle()
-                img, meta = ctrl.aim_and_capture(spec_dir, live_pose, **kwargs)
-                cv2.imwrite(str(sc_dir / f"{key}.jpg"), img)
+                img, meta = ctrl.aim_and_capture(spec_dir, live_pose, frame_id=snap.frame_id, **kwargs)
+                write_image(sc_dir / f"{key}.jpg", img)
 
                 fm = meta["final_match"]
                 pan_err_gt = pan_diff_deg(meta["final_ptz"]["pan"], target_pan)
@@ -144,22 +132,19 @@ def run_benchmark(
 
                 err_str = f"Err={fm['err_px']:.1f}px ({fm['method']}, inliers={fm['inliers']})" if fm["ok"] else f"MATCH FAILED ({fm['reason']})"
                 sub = f"{err_str} | AngleErr=({pan_err_gt:+.2f}, {tilt_err_gt:+.2f})deg | {meta['elapsed_sec']:.1f}s"
-                ann = draw_annotated_frame(img, label, sub, to_match_obj(fm))
-                cv2.imwrite(str(sc_dir / f"{key}_annotated.jpg"), ann)
+                ann = draw_annotated_frame(img, label, sub, MatchResult(**fm) if fm["ok"] else None)
+                write_image(sc_dir / f"{key}_annotated.jpg", ann)
                 grid_panels.append((label, ann))
                 sc_result["cases"][key] = meta
 
             grid = make_comparison_grid(grid_panels, cols=2, panel_width=960)
-            cv2.imwrite(str(run_dir / f"comparison_{sc['name']}.jpg"), grid)
+            write_image(run_dir / f"comparison_{sc['name']}.jpg", grid)
             summary["scenarios"].append(sc_result)
 
         (run_dir / "experiment_report.json").write_text(
             json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         return run_dir
-    finally:
-        bundle.ptz.move_to_position(orig.pan, orig.tilt, zoom=orig.zoom, tolerance_deg=0.2)
-        bundle.close()
 
 
 def main() -> None:

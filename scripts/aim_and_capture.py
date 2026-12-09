@@ -6,12 +6,12 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from contextlib import ExitStack
 from pathlib import Path
-
-import cv2
 
 from ptz_visual_servo.adapters import build_adapters
 from ptz_visual_servo.servo import SlamVisualServoController
+from ptz_visual_servo.storage import write_image
 from ptz_visual_servo.vision import MatchResult, draw_annotated_frame
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -30,42 +30,43 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    bundle = build_adapters(cfg, node_name="ptz_vs_aim")
-    orig = bundle.ptz.get_position()
-    try:
+    with ExitStack() as cleanup:
+        bundle = build_adapters(cfg, node_name="ptz_vs_aim")
+        cleanup.callback(bundle.close)
         snap = bundle.pose.get_snapshot() if args.allow_moving else bundle.pose.assert_idle()
         ctrl = SlamVisualServoController(bundle.ptz, bundle.image, cfg)
+        if args.restore:
+            cleanup.enter_context(bundle.restore_position())
         img, meta = ctrl.aim_and_capture(
             Path(args.spec_dir),
             snap.pose,
             slam_mode=args.slam_mode,
             enable_visual_servo=not args.no_servo,
             driver_mode=args.driver,
+            frame_id=snap.frame_id,
+            source_frame=snap.meta.get("source_frame"),
         )
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S")
-        cv2.imwrite(str(out_dir / f"capture_{ts}.jpg"), img)
+        write_image(out_dir / f"capture_{ts}.jpg", img)
 
         fm = meta["final_match"]
-        m_obj = MatchResult(
-            ok=fm["ok"], method=fm["method"], target_u=fm["target_u"], target_v=fm["target_v"],
-            err_u=fm["err_u"], err_v=fm["err_v"], err_px=fm["err_px"],
-            inliers=fm["inliers"], total_good=fm["total_good"],
+        measurement = (
+            f"Err={fm['err_px']:.1f}px (du={fm['err_u']:+.1f}, dv={fm['err_v']:+.1f})"
+            if fm["ok"] else f"Match failed: {fm['reason']}"
         )
         ann = draw_annotated_frame(
             img,
             f"Mode: {meta['feedforward_mode']} | VS={meta['visual_servo']} ({meta['driver_mode']})",
-            f"Err={fm['err_px']:.1f}px (du={fm['err_u']:+.1f}, dv={fm['err_v']:+.1f}) | inliers={fm['inliers']} | {meta['elapsed_sec']:.1f}s",
-            m_obj,
+            f"{measurement} | inliers={fm['inliers']} | {meta['elapsed_sec']:.1f}s",
+            MatchResult(**fm) if fm["ok"] else None,
         )
-        cv2.imwrite(str(out_dir / f"capture_{ts}_annotated.jpg"), ann)
+        write_image(out_dir / f"capture_{ts}_annotated.jpg", ann)
         (out_dir / f"capture_{ts}.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         print(json.dumps(meta, indent=2, ensure_ascii=False))
-    finally:
-        if args.restore:
-            bundle.ptz.move_to_position(orig.pan, orig.tilt, zoom=orig.zoom, tolerance_deg=0.2)
-        bundle.close()
+        if not meta["outcome"]["ok"]:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

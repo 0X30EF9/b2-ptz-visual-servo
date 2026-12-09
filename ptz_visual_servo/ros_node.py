@@ -28,6 +28,7 @@ from .geometry import (
 )
 from .registry import PointFingerprint, PointFingerprintRegistry
 from .servo import SlamVisualServoController
+from .storage import write_image
 from .vision import MatchResult, draw_annotated_frame
 
 
@@ -130,6 +131,7 @@ class GenericPtzVisualServoNode:
                     pan_cmd=float(req["pan"]),
                     tilt_cmd=float(req["tilt"]),
                     zoom_cmd=float(req.get("zoom", 1.0)),
+                    frame_id=snap.frame_id,
                 )
                 hit = self.registry.lookup(query)
                 if hit is not None:
@@ -144,20 +146,19 @@ class GenericPtzVisualServoNode:
                     slam_mode=slam_mode,
                     enable_visual_servo=bool(req.get("visual_servo", True)),
                     driver_mode=driver,
+                    frame_id=snap.frame_id,
+                    source_frame=snap.meta.get("source_frame"),
                 )
                 fm = meta["final_match"]
+                measurement = f"Err={fm['err_px']:.1f}px" if fm["ok"] else f"Match failed: {fm['reason']}"
                 ann = draw_annotated_frame(
                     img,
                     f"ROS Servo ({meta['driver_mode']}) | {req.get('_matched_point_id', Path(spec_dir).name)}",
-                    f"Err={fm['err_px']:.1f}px | inliers={fm['inliers']} | {meta['elapsed_sec']:.1f}s",
-                    MatchResult(
-                        ok=fm["ok"], method=fm["method"], target_u=fm["target_u"], target_v=fm["target_v"],
-                        err_u=fm["err_u"], err_v=fm["err_v"], err_px=fm["err_px"],
-                        inliers=fm["inliers"], total_good=fm["total_good"],
-                    ),
+                    f"{measurement} | inliers={fm['inliers']} | {meta['elapsed_sec']:.1f}s",
+                    MatchResult(**fm) if fm["ok"] else None,
                 )
                 self._publish_debug_image(ann)
-                result = {"ok": True, "route": "visual_servo", "request": req, "meta": meta}
+                result = {**meta["outcome"], "route": "visual_servo", "request": req, "meta": meta}
             else:
                 if "pan" not in req or "tilt" not in req:
                     raise ValueError("Provide either `spec_dir` or (`pan`, `tilt`)")
@@ -182,17 +183,22 @@ class GenericPtzVisualServoNode:
                 self._publish_debug_image(ann)
                 result = {
                     "ok": True,
+                    "status": "captured", "captured": True, "localized": None, "within_tolerance": None,
                     "route": "slam_feedforward_fallback",
                     "compensated_cmd": {"pan": round(cp, 2), "tilt": round(ct, 2), "zoom": zoom},
                     "final_ptz": {"pan": round(st.pan, 2), "tilt": round(st.tilt, 2), "zoom": round(st.zoom, 2)},
                 }
 
             if self.save_dir is not None:
-                self.save_dir.mkdir(parents=True, exist_ok=True)
                 ts = time.strftime("%Y%m%d_%H%M%S")
                 out_img = self.save_dir / f"ros_servo_{ts}.jpg"
-                cv2.imwrite(str(out_img), img)
-                result["saved_image"] = str(out_img)
+                try:
+                    self.save_dir.mkdir(parents=True, exist_ok=True)
+                    write_image(out_img, img)
+                except OSError as exc:
+                    result.update(ok=False, status="save_failed", saved=False, error=str(exc))
+                else:
+                    result.update(saved=True, saved_image=str(out_img))
 
             self._publish_result(result)
         except Exception as exc:

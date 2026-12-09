@@ -10,6 +10,10 @@ import cv2
 import numpy as np
 
 
+_NCC_MIN_VALID_FRACTION = 0.5
+_NCC_MIN_STDDEV = 4.0
+
+
 @dataclass
 class MatchResult:
     ok: bool
@@ -65,6 +69,41 @@ def _create_detector(name: str, max_features: int):
 
 def _homography_method() -> int:
     return getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
+
+
+def _masked_ncc_scores(
+    template: np.ndarray, template_mask: np.ndarray, search: np.ndarray, search_mask: np.ndarray
+) -> np.ndarray:
+    """Compute zero-mean NCC over the intersection of the masks at each shift."""
+    ref_valid = (template_mask != 0).astype(np.float32)
+    cur_valid = (search_mask != 0).astype(np.float32)
+    # Center 8-bit intensities before accumulating to reduce float32 cancellation.
+    ref = (template.astype(np.float32) - 128.0) * ref_valid
+    cur = (search.astype(np.float32) - 128.0) * cur_valid
+
+    def correlate(image: np.ndarray, patch: np.ndarray) -> np.ndarray:
+        return cv2.matchTemplate(image, patch, cv2.TM_CCORR)
+
+    count = np.rint(correlate(cur_valid, ref_valid))
+    divisor = np.maximum(count, 1.0)
+    sum_ref = correlate(cur_valid, ref)
+    sum_cur = correlate(cur, ref_valid)
+    energy_ref = correlate(cur_valid, ref * ref) - sum_ref**2 / divisor
+    energy_cur = correlate(cur * cur, ref_valid) - sum_cur**2 / divisor
+    covariance = correlate(cur, ref) - sum_ref * sum_cur / divisor
+
+    # Require half the patch and at least four gray levels of standard deviation
+    # on both sides. Correlation on constant or almost constant data is undefined
+    # or dominated by noise, even when both patches hide the same overlay.
+    min_energy = count * _NCC_MIN_STDDEV**2
+    valid = (
+        (count >= _NCC_MIN_VALID_FRACTION * template.size)
+        & (energy_ref >= min_energy)
+        & (energy_cur >= min_energy)
+    )
+    scores = np.full(count.shape, -1.0, dtype=np.float32)
+    scores[valid] = covariance[valid] / np.sqrt(energy_ref[valid] * energy_cur[valid])
+    return np.clip(scores, -1.0, 1.0, out=scores)
 
 
 class VisualLocalizer:
@@ -161,7 +200,9 @@ class VisualLocalizer:
                 feat_reason = f"too_few_good_matches({len(good)})"
 
         if allow_ncc_fallback:
-            ncc = self._ncc_template_fallback(g_ref, g_cur, ref_u * s, ref_v * s, s, W_full, H_full)
+            ncc = self._ncc_template_fallback(
+                g_ref, g_cur, m_ref, m_cur, ref_u * s, ref_v * s, s, W_full, H_full
+            )
             if ncc.ok:
                 return ncc
             return MatchResult(ok=False, method="failed", reason=f"{feat_reason}; {ncc.reason}")
@@ -172,6 +213,8 @@ class VisualLocalizer:
         self,
         g_ref: np.ndarray,
         g_cur: np.ndarray,
+        m_ref: np.ndarray,
+        m_cur: np.ndarray,
         ref_u_s: float,
         ref_v_s: float,
         s: float,
@@ -182,26 +225,36 @@ class VisualLocalizer:
         hr, wr = g_ref.shape
         pw = int(wr * 0.36)
         ph = int(hr * 0.36)
-        y_pad = 0.16 if self.osd_boxes_norm else 0.04
         x0 = max(int(wr * 0.05), min(wr - pw - 1, int(round(ref_u_s - pw / 2))))
-        y0 = max(int(hr * y_pad), min(hr - ph - 1, int(round(ref_v_s - ph / 2))))
+        y0 = max(int(hr * 0.04), min(hr - ph - 1, int(round(ref_v_s - ph / 2))))
         tpl = g_ref[y0 : y0 + ph, x0 : x0 + pw]
         if tpl.size == 0 or tpl.shape[0] < 32 or tpl.shape[1] < 32:
             return MatchResult(ok=False, method="ncc", reason="ncc_patch_too_small")
 
-        sy0 = int(hr * (0.15 if self.osd_boxes_norm else 0.0))
-        sy1 = int(hr * (0.85 if self.osd_boxes_norm else 1.0))
-        search = g_cur[sy0:sy1, :]
-        if search.shape[0] <= tpl.shape[0] or search.shape[1] <= tpl.shape[1]:
+        tpl_mask = m_ref[y0 : y0 + ph, x0 : x0 + pw]
+        if cv2.countNonZero(tpl_mask) < _NCC_MIN_VALID_FRACTION * tpl.size:
+            return MatchResult(ok=False, method="ncc", reason="ncc_patch_masked")
+        if cv2.meanStdDev(tpl, mask=tpl_mask)[1].item() < _NCC_MIN_STDDEV:
+            return MatchResult(ok=False, method="ncc", reason="ncc_patch_low_texture")
+        if g_cur.shape[0] < tpl.shape[0] or g_cur.shape[1] < tpl.shape[1]:
             return MatchResult(ok=False, method="ncc", reason="ncc_search_too_small")
 
-        res = cv2.matchTemplate(search, tpl, cv2.TM_CCOEFF_NORMED)
+        res = _masked_ncc_scores(tpl, tpl_mask, g_cur, m_cur)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
         if max_val < 0.62:
             return MatchResult(ok=False, method="ncc", reason=f"ncc_low_score({max_val:.2f})")
+        # A broad correlation peak can have high-scoring shoulders. Compare
+        # separate local maxima, excluding the immediate localization tolerance.
+        px, py = max_loc
+        radius = max(2, min(8, int(round(0.04 * min(ph, pw)))))
+        res[res < cv2.dilate(res, np.ones((3, 3), np.uint8))] = -1.0
+        res[max(0, py - radius) : py + radius + 1, max(0, px - radius) : px + radius + 1] = -1.0
+        second_val = float(res.max())
+        if max_val - second_val < 0.04:
+            return MatchResult(ok=False, method="ncc", reason=f"ncc_ambiguous({max_val:.2f},{second_val:.2f})")
 
         u_s = max_loc[0] + (ref_u_s - x0)
-        v_s = sy0 + max_loc[1] + (ref_v_s - y0)
+        v_s = max_loc[1] + (ref_v_s - y0)
         u_cur = float(u_s) / s
         v_cur = float(v_s) / s
         eu = u_cur - W_full / 2.0

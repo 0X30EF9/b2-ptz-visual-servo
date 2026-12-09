@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterator, Optional
 
-from ..interfaces import ImageProvider, PoseProvider, PtzActuator
+from ..geometry import pan_diff_deg
+from ..interfaces import ImageProvider, PoseProvider, PtzActuator, PtzState
 
 
 @dataclass
@@ -14,6 +16,25 @@ class AdapterBundle:
     image: ImageProvider
     ptz: PtzActuator
     ros_runtime: Optional[object] = None
+
+    @contextmanager
+    def restore_position(self, initial: Optional[PtzState] = None) -> Iterator[None]:
+        """Restore the original gimbal position after a capture or partial move."""
+        original = initial if initial is not None else self.ptz.get_position()
+        try:
+            yield
+        finally:
+            try:
+                current = self.ptz.get_position()
+            except Exception:
+                # A lost position reading must not suppress the requested restore attempt.
+                current = None
+            if current is None or not (
+                abs(pan_diff_deg(current.pan, original.pan)) <= 0.2
+                and abs(current.tilt - original.tilt) <= 0.2
+                and abs(current.zoom - original.zoom) <= 0.15
+            ):
+                self.ptz.move_to_position(original.pan, original.tilt, zoom=original.zoom, tolerance_deg=0.2)
 
     def close(self) -> None:
         for obj in (self.image, self.ptz, self.pose):

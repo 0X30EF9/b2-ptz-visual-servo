@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from ptz_visual_servo.registry import (
@@ -13,6 +14,19 @@ from ptz_visual_servo.registry import (
 
 
 class TestPointFingerprintRegistry(unittest.TestCase):
+    def test_only_comparable_frames_match_and_legacy_fingerprints_load(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "index.json"
+            registry = PointFingerprintRegistry(path)
+            key = PointFingerprint(1, 2, 3, 4, 5, 1, "map")
+            registry.register(RegistryEntry("valve", "valve", key))
+            restored = PointFingerprintRegistry(path)
+            self.assertIsNotNone(restored.lookup(key))
+            self.assertIsNone(restored.lookup(replace(key, frame_id="odom")))
+            old_key = replace(key, frame_id="")
+            self.assertNotIn("frame_id", old_key.to_dict())
+            self.assertEqual(PointFingerprint.from_dict(old_key.to_dict()), old_key)
+
     def test_distinguish_multiple_targets_at_same_stop_and_fallback_on_unknown(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             idx_path = Path(td) / "registry.json"
