@@ -1,0 +1,17 @@
+{
+  "name": "PTZ Visual Servo (ROS 2 Jazzy)",
+  "build": {
+    "dockerfile": "../docker/Dockerfile",
+    "context": "..",
+    "args": { "USER_ID": "1000", "GROUP_ID": "1000" }
+  },
+  "workspaceFolder": "/workspaces/b2-ptz-visual-servo",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/b2-ptz-visual-servo,type=bind",
+  "remoteUser": "rosuser",
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-python.python", "ms-iot.vscode-ros"],
+      "settings": { "python.defaultInterpreterPath": "/opt/venv/bin/python" }
+    }
+  }
+}

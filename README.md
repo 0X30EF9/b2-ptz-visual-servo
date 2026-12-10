@@ -144,3 +144,23 @@ ROS 模板请求在结果顶层返回下表字段。Python 接口及命令行抓
 | :--- | :---: | :---: | :---: | :---: |
 | **Scene 1（典型日常偏差）** | 864.4 px (`-1.60°, -1.90°`) | 648.7 px (`+1.20°, -1.20°`) | **39.5 px** (`+0.00°, -0.20°`) | **12.1 px** (`-0.10°, -0.10°`) |
 | **Scene 2（大偏差/脱靶出框）** | 1457.1 px (`+2.00°, +3.10°`) | 899.3 px (`-1.80°, +1.40°`) | **43.6 px** (`-0.20°, -0.20°`) | **15.8 px** (`-0.10°, -0.20°`) |
+
+---
+
+## 五、可选 Docker 开发环境（`ros2-dev-workflow`）
+
+内置 ROS 2 Jazzy（`rclpy` / `tf2_ros` / CycloneDDS）+ OpenCV + NumPy + `websockets`，不影响宿主机原生运行：
+
+```bash
+# Linux / macOS / WSL2
+./scripts/run_dev.sh
+./scripts/run_dev.sh python3 -m unittest discover -s tests -v
+```
+
+```powershell
+# Windows (PowerShell + Docker Desktop)
+.\scripts\run_dev.ps1
+.\scripts\run_dev.ps1 python3 -m unittest discover -s tests -v
+```
+
+支持 VS Code **Reopen in Container**（`.devcontainer/devcontainer.json`）；如需 RViz2 桌面工具，构建时传入 `BASE_IMAGE=osrf/ros:jazzy-desktop`。

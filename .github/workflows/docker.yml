@@ -1,0 +1,25 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    paths: ["docker/**", ".devcontainer/**", ".dockerignore", "requirements.txt", "pyproject.toml", ".github/workflows/docker.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["docker/**", ".devcontainer/**", ".dockerignore", "requirements.txt", "pyproject.toml", ".github/workflows/docker.yml"]
+  workflow_dispatch:
+
+jobs:
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell scripts
+        run: |
+          bash -n docker/entrypoint.sh
+          bash -n scripts/run_dev.sh
+      - name: Build and verify container
+        run: |
+          docker build --build-arg USER_ID=$(id -u) --build-arg GROUP_ID=$(id -g) -t b2-ptz-visual-servo:ci -f docker/Dockerfile .
+          docker run --rm -v "$PWD:/workspaces/b2-ptz-visual-servo" -w /workspaces/b2-ptz-visual-servo b2-ptz-visual-servo:ci \
+            bash -lc 'python3 -c "import rclpy, cv2, ptz_visual_servo; print(\"Imports OK\")" && python3 -m unittest discover -s tests -v'
