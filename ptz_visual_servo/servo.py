@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -14,7 +15,7 @@ import numpy as np
 from .geometry import (
     GimbalExtrinsics,
     SlamPose6DoF,
-    compensate_ptz_attitude_only,
+    compensate_ptz_attitude,
     compensate_ptz_from_target_3d,
     compensate_ptz_with_depth,
     interpolate_focal_px,
@@ -25,6 +26,49 @@ from .geometry import (
 from .interfaces import ImageProvider, PtzActuator, PtzState
 from .storage import template_generation, write_image
 from .vision import MatchResult, VisualLocalizer
+
+
+@dataclass
+class ServoConfig:
+    """Optional reliability controls; legacy configuration values retain their defaults."""
+
+    attitude_mode: str = "full_3d"
+    roll_pitch_gain: float = 1.0
+    revert_on_regression: bool = True
+    regression_margin_px: float = 15.0
+    max_servo_correction_deg: Optional[float] = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ServoConfig":
+        return cls(**{f.name: data[f.name] for f in fields(cls) if f.name in data})
+
+
+class AlignmentGuard:
+    """Track verified states at one zoom, using wrapped pan for the angular limit."""
+
+    def __init__(self, pan: float, tilt: float, config: ServoConfig):
+        self.anchor = (pan, tilt)
+        self.config = config
+        self.best: Optional[Tuple[float, float, float]] = None
+
+    def exceeds(self, pan: float, tilt: float) -> bool:
+        limit = self.config.max_servo_correction_deg
+        return limit is not None and (
+            abs(pan_diff_deg(pan, self.anchor[0])) > limit or abs(tilt - self.anchor[1]) > limit
+        )
+
+    def observe(self, pan: float, tilt: float, match: MatchResult) -> bool:
+        """Return True for a failed/regressed measurement after a verified best state."""
+        if self.best is not None and self.config.revert_on_regression and (
+            not match.ok or match.err_px > self.best[2] + self.config.regression_margin_px
+        ):
+            return True
+        if match.ok and (self.best is None or match.err_px < self.best[2]):
+            self.best = (pan, tilt, match.err_px)
+        return False
+
+    def revert_pose(self) -> Tuple[float, float]:
+        return self.best[:2] if self.best is not None else self.anchor
 
 
 class SlamVisualServoController:
@@ -39,6 +83,9 @@ class SlamVisualServoController:
         self.focal_curve = cam_cfg.get("focal_curve_px", {"1.0": [2588.0, 2613.0]})
         osd_boxes = cam_cfg.get("osd_mask_boxes_norm", [])
         servo_cfg = cfg.get("servo", {})
+        self.servo_config = ServoConfig.from_dict(servo_cfg)
+        self.attitude_mode = self.servo_config.attitude_mode
+        self.roll_pitch_gain = self.servo_config.roll_pitch_gain
         self.driver_mode = str(servo_cfg.get("driver_mode", "angle_ibvs"))
         self.gain_kp = float(servo_cfg.get("gain_kp", 0.85))
         self.max_iters = int(servo_cfg.get("max_iters_per_stage", 4))
@@ -140,8 +187,12 @@ class SlamVisualServoController:
             if depth is not None and float(depth) > 0.1:
                 p, t = compensate_ptz_with_depth(ref_pose, cur_pose, ref_pan, ref_tilt, float(depth), self.extrinsics)
                 return p, t, f"slam_6dof_est_depth_{float(depth):.2f}m"
-        p, t = compensate_ptz_attitude_only(ref_pose, cur_pose, ref_pan, ref_tilt, self.extrinsics)
-        return p, t, "slam_6dof_attitude_only"
+        mode = "yaw_only" if slam_mode == "yaw_only" else self.attitude_mode
+        p, t = compensate_ptz_attitude(
+            ref_pose, cur_pose, ref_pan, ref_tilt, self.extrinsics, mode, self.roll_pitch_gain
+        )
+        label = "slam_yaw_only" if mode == "yaw_only" else "slam_6dof_attitude_only"
+        return p, t, label
 
     def aim_and_capture(
         self,
@@ -218,6 +269,9 @@ class SlamVisualServoController:
         last_img = None
         last_state = None
         fallback_used = False
+        regression_reverted = False
+        guardrail_triggered = False
+        final_match = None
 
         for stage_idx, stage in enumerate(stages):
             z_cmd = float(stage["zoom_cmd"])
@@ -230,14 +284,34 @@ class SlamVisualServoController:
             cur_pan, cur_tilt = st.pan, st.tilt
             last_state = st
 
-            stage_converged = False
             prev_err_px: Optional[float] = None
             adaptive_gain = self.gain_kp
+            guard = AlignmentGuard(cur_pan, cur_tilt, self.servo_config)
+            moved_since_frame = True
+
+            def revert_best():
+                nonlocal st, cur_pan, cur_tilt, last_state, last_img, final_match, moved_since_frame
+                st = self._move_for_stage(*guard.revert_pose(), z_cmd)
+                cur_pan, cur_tilt = st.pan, st.tilt
+                last_state = st
+                last_img = self.image.grab_bgr_image()
+                final_match = self.localizer.locate_target(ref_img, last_img, ref_pt)
+                moved_since_frame = False
 
             for it in range(self.max_iters):
                 frame = self.image.grab_bgr_image()
                 last_img = frame
                 match = self.localizer.locate_target(ref_img, frame, ref_pt)
+                moved_since_frame = False
+                if is_final_stage:
+                    final_match = match
+                    if guard.observe(cur_pan, cur_tilt, match):
+                        regression_reverted = True
+                        fallback_used = fallback_used or not match.ok
+                        trace.append({"stage_zoom": z_cmd, "iter": it, "action": "regression_reverted",
+                                      "match": _match_to_dict(match)})
+                        revert_best()
+                        break
                 step_rec: Dict[str, Any] = {
                     "stage_zoom": z_cmd,
                     "iter": it,
@@ -254,7 +328,6 @@ class SlamVisualServoController:
                 if match.err_px <= conv_px:
                     step_rec["action"] = "converged"
                     trace.append(step_rec)
-                    stage_converged = True
                     break
 
                 if prev_err_px is not None and match.err_px > prev_err_px * 0.9:
@@ -287,10 +360,15 @@ class SlamVisualServoController:
                     if abs(d_pan) < 0.05 and abs(d_tilt) < 0.05:
                         step_rec["action"] = "sub_resolution_stop"
                         trace.append(step_rec)
-                        stage_converged = True
                         break
                     target_p = wrap_deg_360(cur_pan + d_pan)
                     target_t = max(-90.0, min(90.0, cur_tilt + d_tilt))
+                    if is_final_stage and guard.exceeds(target_p, target_t):
+                        guardrail_triggered = True
+                        step_rec["action"] = "guardrail_reverted"
+                        trace.append(step_rec)
+                        revert_best()
+                        break
                     st = self.ptz.move_to_position(target_p, target_t, zoom=None, tolerance_deg=self.move_tol_deg)
                     cur_pan, cur_tilt = st.pan, st.tilt
                     step_rec["action"] = "angle_ibvs"
@@ -298,22 +376,35 @@ class SlamVisualServoController:
                     step_rec["ptz_after"] = [round(st.pan, 2), round(st.tilt, 2), round(st.zoom, 2)]
 
                 last_state = st
+                moved_since_frame = True
                 trace.append(step_rec)
+                if is_final_stage and guard.exceeds(cur_pan, cur_tilt):
+                    guardrail_triggered = True
+                    revert_best()
+                    break
 
-            if is_final_stage and not stage_converged:
+            if is_final_stage and (moved_since_frame or last_img is None):
                 last_img = self.image.grab_bgr_image()
                 last_state = self.ptz.get_position()
+                final_match = self.localizer.locate_target(ref_img, last_img, ref_pt)
+                if guard.observe(last_state.pan, last_state.tilt, final_match):
+                    regression_reverted = True
+                    fallback_used = fallback_used or not final_match.ok
+                    revert_best()
 
         assert last_img is not None and last_state is not None
-        final_match = self.localizer.locate_target(
-            final_ref_img, last_img, tuple(final_stage["ref_point_px"])
-        )
+        if final_match is None:
+            final_match = self.localizer.locate_target(
+                final_ref_img, last_img, tuple(final_stage["ref_point_px"])
+            )
         elapsed = time.monotonic() - t_start
         meta = {
             "feedforward_mode": ff_label,
             "visual_servo": True,
             "driver_mode": active_driver,
             "fallback_used": fallback_used,
+            "regression_reverted": regression_reverted,
+            "guardrail_triggered": guardrail_triggered,
             "initial_cmd": {"pan": round(start_pan, 2), "tilt": round(start_tilt, 2)},
             "final_ptz": {
                 "pan": round(last_state.pan, 2),

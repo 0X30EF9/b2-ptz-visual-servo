@@ -14,11 +14,17 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .geometry import pan_diff_deg, wrap_deg_180
+
+
+_registry_lock = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -65,6 +71,10 @@ class MatchTolerances:
     tilt_deg: float = 2.0
     zoom: float = 1.0
 
+    @classmethod
+    def strict_patrol(cls) -> "MatchTolerances":
+        return cls(nav_pos_m=0.35, nav_yaw_deg=15.0, pan_deg=0.5, tilt_deg=0.5, zoom=0.25)
+
 
 @dataclass(frozen=True)
 class RegistryEntry:
@@ -105,15 +115,38 @@ class PointFingerprintRegistry:
         self.entries = [RegistryEntry.from_dict(item) for item in data.get("entries", [])]
 
     def save(self) -> None:
-        self.index_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"version": 1, "entries": [e.to_dict() for e in self.entries]}
-        self.index_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        with _registry_lock:
+            self.index_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"version": 1, "entries": [e.to_dict() for e in self.entries]}
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=self.index_path.parent,
+                    prefix=f".{self.index_path.name}.", suffix=".tmp", delete=False,
+                ) as stream:
+                    temp_path = Path(stream.name)
+                    json.dump(payload, stream, indent=2, ensure_ascii=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp_path, self.index_path)
+            finally:
+                if temp_path is not None:
+                    temp_path.unlink(missing_ok=True)
 
     def register(self, entry: RegistryEntry, overwrite: bool = True) -> None:
-        if overwrite:
-            self.entries = [e for e in self.entries if e.point_id != entry.point_id]
-        self.entries.append(entry)
-        self.save()
+        # Serialize read/modify/publish across hook instances in this process.
+        with _registry_lock:
+            if self.index_path.exists():
+                self.load()
+            previous = self.entries[:]
+            try:
+                if overwrite:
+                    self.entries = [e for e in self.entries if e.point_id != entry.point_id]
+                self.entries.append(entry)
+                self.save()
+            except Exception:
+                self.entries = previous
+                raise
 
     def lookup(
         self,

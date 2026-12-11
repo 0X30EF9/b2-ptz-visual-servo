@@ -2,6 +2,7 @@
 
 import math
 import unittest
+from dataclasses import replace
 
 import numpy as np
 
@@ -9,6 +10,8 @@ from ptz_visual_servo.geometry import (
     GimbalExtrinsics,
     SlamPose6DoF,
     compensate_ptz_attitude_only,
+    compensate_ptz_attitude,
+    compensate_ptz_yaw_only,
     compensate_ptz_from_target_3d,
     compensate_ptz_with_depth,
     pan_diff_deg,
@@ -21,6 +24,34 @@ from ptz_visual_servo.geometry import (
 
 
 class TestGeometry(unittest.TestCase):
+    def test_yaw_only_ignores_field_roll_pitch_and_wraps_both_signs(self):
+        ref = perturb_slam_pose(SlamPose6DoF(0, 0, 0, 0, 0, 0, 1), dyaw_deg=179)
+        cur = perturb_slam_pose(SlamPose6DoF(20, 30, 2, 0, 0, 0, 1),
+                                droll_deg=4, dpitch_deg=6, dyaw_deg=-179)
+        self.assertEqual(compensate_ptz_yaw_only(ref, cur, 359, -17.2), (1.0, -17.2))
+        ext = replace(GimbalExtrinsics(), pan_clockwise_positive=False)
+        self.assertEqual(compensate_ptz_yaw_only(ref, cur, 1, 99, ext), (359.0, 90.0))
+        self.assertEqual(compensate_ptz_yaw_only(ref, cur, 1, -99, ext)[1], -90.0)
+
+    def test_attitude_dispatch_gain_endpoints_and_invalid_modes(self):
+        ref = self.base_pose
+        cur = perturb_slam_pose(ref, dpitch_deg=6)
+        yaw = compensate_ptz_yaw_only(ref, cur, 0, -17.2)
+        full = compensate_ptz_attitude_only(ref, cur, 0, -17.2)
+        self.assertEqual(compensate_ptz_attitude(ref, cur, 0, -17.2), full)
+        self.assertEqual(compensate_ptz_attitude(ref, cur, 0, -17.2, attitude_mode="yaw_only"), yaw)
+        for gain in (0, -1):
+            self.assertEqual(compensate_ptz_attitude(ref, cur, 0, -17.2, roll_pitch_gain=gain), yaw)
+        values = [compensate_ptz_attitude(ref, cur, 0, -17.2, roll_pitch_gain=g)[1]
+                  for g in (0, 0.25, 0.5, 0.75, 1)]
+        np.testing.assert_allclose(values, [-17.2, -15.7, -14.2, -12.7, -11.2], atol=1e-6)
+        for mode in ("bad", "", "YAW_ONLY"):
+            with self.assertRaises(ValueError):
+                compensate_ptz_attitude(ref, cur, 0, 0, attitude_mode=mode, roll_pitch_gain=0)
+        for gain in (float("nan"), float("inf"), 1.1):
+            with self.assertRaises(ValueError):
+                compensate_ptz_attitude(ref, cur, 0, 0, roll_pitch_gain=gain)
+
     def setUp(self) -> None:
         self.ext = GimbalExtrinsics(
             t_base_to_gimbal=(0.22, 0.0, 0.28),

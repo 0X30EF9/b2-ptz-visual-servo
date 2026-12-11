@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import tempfile
 import unittest
+from unittest.mock import Mock
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -13,9 +14,10 @@ import cv2
 import numpy as np
 
 from ptz_visual_servo.adapters.ros_generic import decode_ros_image_msg
-from ptz_visual_servo.geometry import SlamPose6DoF, interpolate_focal_px, pan_diff_deg, wrap_deg_360
+from ptz_visual_servo.geometry import SlamPose6DoF, interpolate_focal_px, pan_diff_deg, wrap_deg_360, perturb_slam_pose
 from ptz_visual_servo.interfaces import ImageProvider, PtzActuator, PtzState
 from ptz_visual_servo.servo import SlamVisualServoController
+from ptz_visual_servo.vision import MatchResult
 
 
 class SyntheticCameraAndGimbal(PtzActuator, ImageProvider):
@@ -203,6 +205,105 @@ class TestGenericServoAndRosCompatibility(unittest.TestCase):
                     )
                     self.assertEqual(meta["final_ptz"]["zoom"], 1.0)
                     np.testing.assert_array_equal(frame, reference)
+
+
+class TestFinalStageReliability(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.pose = SlamPose6DoF(0, 0, 0, 0, 0, 0, 1)
+        self.state = PtzState(359, -17.2, 5.5)
+        self.ptz, self.image = Mock(), Mock()
+        self.ptz.move_to_position.side_effect = self.move
+        self.ptz.get_position.side_effect = lambda: self.state
+        self.ptz.supports_point_to_image.return_value = True
+        self.ptz.point_to_image.side_effect = self.point
+        self.point_delta = 0.5
+        self.image.grab_bgr_image.return_value = np.zeros((180, 320, 3), np.uint8)
+
+    def move(self, pan, tilt, zoom=None, **kwargs):
+        self.state = PtzState(wrap_deg_360(pan), tilt, self.state.zoom if zoom is None else zoom)
+        return self.state
+
+    def point(self, *args, **kwargs):
+        return self.move(self.state.pan + self.point_delta, self.state.tilt)
+
+    def controller(self, *, errors=(260, 332, 260), **servo):
+        cfg = {"servo": {"driver_mode": "point_to_image", "max_iters_per_stage": 2, **servo}}
+        ctrl = SlamVisualServoController(self.ptz, self.image, cfg)
+        ctrl.teach_target(self.directory, "field", self.pose, 359, -17.2, [5.5])
+        ctrl.localizer.locate_target = Mock(side_effect=[
+            MatchResult(False, "failed") if err is None else MatchResult(
+                True, "offline", err_px=err, err_u=err, target_u=160 + err, target_v=90,
+            ) for err in errors
+        ])
+        self.image.grab_bgr_image.reset_mock()
+        self.ptz.move_to_position.reset_mock()
+        return ctrl
+
+    def test_field_regression_and_failed_match_revert_both_next_iter_and_final_verification(self):
+        for iterations, errors, margin in ((2, (260, 332, 260), 15), (1, (260, 332, 260), 15),
+                                            (2, (260, None, 260), 15), (1, (182, 194, 182), 10)):
+            with self.subTest(iterations=iterations, errors=errors):
+                ctrl = self.controller(errors=errors, max_iters_per_stage=iterations, regression_margin_px=margin)
+                _, report = ctrl.aim_and_capture(self.directory, self.pose)
+                self.assertTrue(report["regression_reverted"])
+                self.assertEqual(report["final_ptz"], {"pan": 359, "tilt": -17.2, "zoom": 5.5})
+                self.assertEqual(report["final_match"]["err_px"], errors[0])
+                self.assertEqual(self.image.grab_bgr_image.call_count, 3)
+
+    def test_best_state_updates_across_wrap_and_is_restored(self):
+        ctrl = self.controller(errors=(260, 180, 210, 180), max_iters_per_stage=3)
+        _, report = ctrl.aim_and_capture(self.directory, self.pose)
+        self.assertTrue(report["regression_reverted"])
+        self.assertEqual(report["final_ptz"]["pan"], 359.5)
+        self.assertEqual(report["final_match"]["err_px"], 180)
+
+    def test_guardrail_both_drivers_retains_zoom_and_reverifies(self):
+        for driver in ("point_to_image", "angle_ibvs"):
+            with self.subTest(driver=driver):
+                ctrl = self.controller(errors=(260, 260), driver_mode=driver, max_servo_correction_deg=0.1)
+                _, report = ctrl.aim_and_capture(self.directory, self.pose)
+                self.assertTrue(report["guardrail_triggered"])
+                self.assertFalse(report["regression_reverted"])
+                self.assertEqual(report["final_ptz"], {"pan": 359, "tilt": -17.2, "zoom": 5.5})
+
+    def test_guardrail_uses_shortest_pan_difference_across_zero(self):
+        self.point_delta = 2
+        ctrl = self.controller(errors=(260, 20), max_iters_per_stage=1, max_servo_correction_deg=3)
+        _, report = ctrl.aim_and_capture(self.directory, self.pose)
+        self.assertFalse(report["guardrail_triggered"])
+        self.assertEqual(report["final_ptz"]["pan"], 1)
+        self.assertEqual(report["outcome"]["status"], "aligned")
+
+    def test_submargin_and_opt_out_do_not_revert(self):
+        for errors, opt in (((182, 194), True), ((260, 332), False)):
+            ctrl = self.controller(errors=errors, max_iters_per_stage=1, revert_on_regression=opt)
+            _, report = ctrl.aim_and_capture(self.directory, self.pose)
+            self.assertFalse(report["regression_reverted"])
+            self.assertEqual(report["final_match"]["err_px"], errors[-1])
+
+    def test_converged_frame_is_reused(self):
+        ctrl = self.controller(errors=(20,))
+        _, report = ctrl.aim_and_capture(self.directory, self.pose)
+        self.assertEqual(report["outcome"]["status"], "aligned")
+        self.image.grab_bgr_image.assert_called_once()
+
+    def test_configurable_attitude_and_direct_yaw_alias(self):
+        import json
+        ctrl = self.controller(errors=(), attitude_mode="yaw_only", roll_pitch_gain=0)
+        spec = json.loads((self.directory / "target_spec.json").read_text())
+        cur = perturb_slam_pose(self.pose, droll_deg=4, dpitch_deg=6, dyaw_deg=3)
+        for mode in ("attitude_only", "yaw_only"):
+            pan, tilt, label = ctrl.compute_slam_feedforward(spec, cur, slam_mode=mode)
+            self.assertAlmostEqual(pan, 2)
+            self.assertEqual(tilt, -17.2)
+            self.assertEqual(label, "slam_yaw_only")
+        ctrl = self.controller(errors=())
+        self.assertEqual(ctrl.compute_slam_feedforward(spec, cur, "yaw_only")[1], -17.2)
+        full = ctrl.compute_slam_feedforward(spec, cur)[1]
+        self.assertGreater(abs(full + 17.2), 4)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from ptz_visual_servo.registry import (
     MatchTolerances,
@@ -14,6 +15,44 @@ from ptz_visual_servo.registry import (
 
 
 class TestPointFingerprintRegistry(unittest.TestCase):
+    def test_strict_patrol_rejects_both_field_collisions_without_changing_defaults(self):
+        strict = MatchTolerances.strict_patrol()
+        self.assertEqual(strict, MatchTolerances(0.35, 15, 0.5, 0.5, 0.25))
+        with tempfile.TemporaryDirectory() as td:
+            reg = PointFingerprintRegistry(Path(td) / "registry.json")
+            key = PointFingerprint(0, 0, 0, 4.2, -15.7, 3.5)
+            reg.register(RegistryEntry("field", "spec", key))
+            colliding = replace(key, pan_cmd=4.1, tilt_cmd=-17.2, zoom_cmd=2.5)
+            self.assertIsNotNone(reg.lookup(colliding))
+            self.assertIsNone(reg.lookup(colliding, strict))
+            reg.register(RegistryEntry("zoom", "spec", replace(key, zoom_cmd=5.5)))
+            self.assertIsNone(reg.lookup(replace(key, zoom_cmd=5.8), strict))
+            self.assertEqual(reg.lookup(replace(key, pan_cmd=4.3, zoom_cmd=5.6), strict)[0].point_id, "zoom")
+
+    def test_atomic_register_failure_keeps_disk_and_memory_and_cleans_temp(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "registry.json"
+            reg = PointFingerprintRegistry(path)
+            key = PointFingerprint(0, 0, 0, 0, 0, 1)
+            entry = RegistryEntry("old", "spec", key)
+            reg.register(entry)
+            previous = path.read_bytes()
+            with patch("ptz_visual_servo.registry.os.replace", side_effect=OSError("read-only")):
+                with self.assertRaises(OSError):
+                    reg.register(replace(entry, point_id="new"))
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertEqual(reg.entries, [entry])
+            self.assertEqual(list(Path(td).iterdir()), [path])
+
+    def test_register_merges_stale_instances(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "registry.json"
+            first, second = PointFingerprintRegistry(path), PointFingerprintRegistry(path)
+            key = PointFingerprint(0, 0, 0, 0, 0, 1)
+            first.register(RegistryEntry("first", "spec", key))
+            second.register(RegistryEntry("second", "spec", key))
+            self.assertEqual([e.point_id for e in PointFingerprintRegistry(path).entries], ["first", "second"])
+
     def test_only_comparable_frames_match_and_legacy_fingerprints_load(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "index.json"

@@ -23,7 +23,7 @@ from .adapters.factory import AdapterBundle, build_adapters
 from .adapters.ros_generic import Ros2Runtime, make_qos
 from .geometry import (
     GimbalExtrinsics,
-    compensate_ptz_attitude_only,
+    compensate_ptz_attitude,
     compensate_ptz_with_depth,
 )
 from .registry import PointFingerprint, PointFingerprintRegistry
@@ -169,8 +169,10 @@ class GenericPtzVisualServoNode:
                         ref_pose, snap.pose, float(req["pan"]), float(req["tilt"]), float(fb_depth), self.extrinsics
                     )
                 else:
-                    cp, ct = compensate_ptz_attitude_only(
-                        ref_pose, snap.pose, float(req["pan"]), float(req["tilt"]), self.extrinsics
+                    cp, ct = compensate_ptz_attitude(
+                        ref_pose, snap.pose, float(req["pan"]), float(req["tilt"]), self.extrinsics,
+                        "yaw_only" if slam_mode == "yaw_only" else self.controller.attitude_mode,
+                        self.controller.roll_pitch_gain,
                     )
                 zoom = float(req["zoom"]) if "zoom" in req else None
                 st = self.bundle.ptz.move_to_position(cp, ct, zoom=zoom)

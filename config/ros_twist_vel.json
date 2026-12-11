@@ -54,6 +54,11 @@
     "osd_mask_boxes_norm": []
   },
   "servo": {
+    "attitude_mode": "full_3d",
+    "roll_pitch_gain": 1.0,
+    "revert_on_regression": true,
+    "regression_margin_px": 15.0,
+    "max_servo_correction_deg": null,
     "driver_mode": "angle_ibvs",
     "detector": "akaze",
     "max_features": 1500,

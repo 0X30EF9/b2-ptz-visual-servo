@@ -50,6 +50,11 @@
     ]
   },
   "servo": {
+    "attitude_mode": "full_3d",
+    "roll_pitch_gain": 1.0,
+    "revert_on_regression": true,
+    "regression_margin_px": 15.0,
+    "max_servo_correction_deg": null,
     "driver_mode": "point_to_image",
     "detector": "sift",
     "max_features": 2000,

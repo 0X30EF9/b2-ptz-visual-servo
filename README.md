@@ -8,6 +8,41 @@
 
 ---
 
+## 现场巡检可靠性配置（2026-12-10 数据迭代）
+
+核心控制器的 `servo.attitude_mode` 默认 `"full_3d"`、`roll_pitch_gain=1.0`，保持原有姿态前馈行为。未完成 roll/pitch 外参标定的现场建议使用 `"yaw_only"`（tilt 保持示教角）；`slam_mode="yaw_only"` 可直接覆盖模式。`full_3d` 的 `0 < roll_pitch_gain < 1` 缩放两次位姿的 roll/pitch，`<=0` 等同 yaw-only。ROS 无模板前馈同样读取此配置。
+
+末级默认启用 `revert_on_regression=true`：纠偏后失配或误差超过历史最佳值加 `regression_margin_px=15` 时，返回该级已验证的最佳位置，保持目标倍率并重新抓图验证。可选 `max_servo_correction_deg` 限制相对末级起点的累计角度（核心默认 `null`）；报告增加 `regression_reverted` / `guardrail_triggered`，原有 `outcome` 判定保持不变。对于 `182→194 px` 这类 12 px 退化，可将 margin 调至小于 12；默认 15 px 会容忍它。
+
+`MatchTolerances.strict_patrol()` 提供 `(nav_pos_m=0.35, nav_yaw_deg=15, pan_deg=0.5, tilt_deg=0.5, zoom=0.25)`，用于区分相邻巡检视角和倍率。通用 `MatchTolerances()` 默认值保留。注册表使用同目录临时文件、flush/fsync 和 `os.replace` 发布；进程内注册操作串行合并已有条目，失败时保留旧文件与内存状态。
+
+现场接入入口：
+
+```python
+from ptz_visual_servo.live_inspection_hook import handle_move_to_angle
+
+handled = handle_move_to_angle(ops, input_data)  # ops.control 为现有 PTZ_Control
+if handled is None:
+    pass  # 调用方继续执行原有 MoveToAngleTask
+```
+
+配置每次调用重新读取：默认项目根目录为模块上两级，先查根目录 `live_hook.json`，不存在时查 [`config/live_hook.json`](config/live_hook.json)。可用 `PTZ_VS_PROJECT_ROOT`、`PTZ_VS_HOOK_CONFIG` 覆盖；相机配置默认 `config/unitree_b2_hikmicro.json`。hook 默认 yaw-only / gain=0、严格指纹、`max_servo_correction_deg=6`，已知点使用当前双掩膜零均值 NCC 和歧义拒绝逻辑；新点仅在导航距离、yaw、roll/pitch 和磁盘空间均通过质量门限后学习，并在模板完整发布后注册。
+
+`save_before_comparison=false` 默认省略诊断抓图。开启时，只有剩余时间大于预计诊断耗时（`before_capture_estimate_sec` 默认 6 秒）加 `min_servo_budget_sec=6` 才采集；`max_hook_budget_sec=12` 限制可选工作和新纠偏。低倍级不会消耗最后 6 秒预留；末级循环进入时尚未超时，至少测量一次（默认末级 2 次、低倍级 1 次）。最后一次移动必须验证，收敛帧直接复用。硬件在途调用、必要回退和最终验证可能超过预算，`budget_exceeded` 显式记录这一点。该预算不是硬实时超时保证。
+
+hook 在 `captures/live_runs/` 保存轮转日志、`summary.jsonl`、可选图片和元数据；模板及索引分别在 `captures/live_specs/`、`captures/live_point_registry.json`。显式 `outcome` 为 `aligned`、`out_of_tolerance`、`target_not_found`、`guardrail_reverted`、`regression_reverted`、`slam_ff_only` 或 `slam_ff_autolearn`。回退标记说明执行过保护动作，实际最终匹配见 `final_match_ok` / `after_err_px`。
+
+离线测试可向 `handle_move_to_angle(..., **dependencies)` 或 `LiveInspectionHook` 注入 `slam_client`、`grab_visible`、`call_point_to_image`、`move_ptz`、`hook_config_path`、`cam_config_path`、`project_root`，以及 `localizer` / 单调时钟 `clock`。硬件回调签名与模块内对应 helper 相同；硬件失败抛出异常，由调度端记录，避免已经部分执行的动作被盲目重试。
+
+```bash
+python scripts/summarize_live_runs.py --jsonl captures/live_runs/summary.jsonl
+python scripts/summarize_live_runs.py --jsonl captures/live_runs/summary.jsonl --markdown
+```
+
+汇总兼容旧日志和新 schema：统计路线、结果、匹配失败、空迭代、回退、误差分位数、耗时和 `fp_score>=0.5` 疑似碰撞样例。improved/regressed 仅统计 before/after 都有效的记录（默认关闭 before 后不进入这组比较）；match_failed 统计最终失配，zero_iter_starved 统计命中记录的 `trace: []`，分位数采用标准中位数和最近秩 P90。高指纹分数仅作为人工复核线索。
+
+---
+
 ## 一、系统架构与标准 ROS2 话题接口
 
 ```text

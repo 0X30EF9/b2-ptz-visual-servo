@@ -10,9 +10,9 @@ import cv2
 import numpy as np
 
 
-def write_image(path: Path, image: np.ndarray) -> None:
+def write_image(path: Path, image: np.ndarray, params=None) -> None:
     try:
-        written = cv2.imwrite(str(path), image)
+        written = cv2.imwrite(str(path), image, params) if params is not None else cv2.imwrite(str(path), image)
     except cv2.error as exc:
         raise OSError(f"Cannot write image {path}: {exc}") from exc
     if not written:
@@ -30,7 +30,8 @@ def template_generation(spec_dir: Path):
         yield images, manifest
 
         published_images = spec_dir / images.name
-        images.rename(published_images)
+        # Path.replace uses os.replace, on the same filesystem as the manifest.
+        images.replace(published_images)
         try:
             manifest.replace(spec_dir / "target_spec.json")
         except OSError:

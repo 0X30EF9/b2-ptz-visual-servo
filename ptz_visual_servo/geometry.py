@@ -287,6 +287,50 @@ def compensate_ptz_attitude_only(
     return ray_gimbal_to_ptz(d_cur_g, extrinsics)
 
 
+def compensate_ptz_yaw_only(
+    ref_pose: SlamPose6DoF,
+    cur_pose: SlamPose6DoF,
+    ref_pan_deg: float,
+    ref_tilt_deg: float,
+    extrinsics: GimbalExtrinsics = GimbalExtrinsics(),
+) -> Tuple[float, float]:
+    """Cancel base yaw drift without coupling uncalibrated roll/pitch into tilt."""
+    delta = wrap_deg_180(cur_pose.rpy_deg()[2] - ref_pose.rpy_deg()[2])
+    sign = 1.0 if extrinsics.pan_clockwise_positive else -1.0
+    return wrap_deg_360(ref_pan_deg + sign * delta), max(-90.0, min(90.0, ref_tilt_deg))
+
+
+def compensate_ptz_attitude(
+    ref_pose: SlamPose6DoF,
+    cur_pose: SlamPose6DoF,
+    ref_pan_deg: float,
+    ref_tilt_deg: float,
+    extrinsics: GimbalExtrinsics = GimbalExtrinsics(),
+    attitude_mode: str = "full_3d",
+    roll_pitch_gain: float = 1.0,
+) -> Tuple[float, float]:
+    """Select yaw-only or calibrated 3D attitude compensation.
+
+    Intermediate gains scale each pose's Euler roll/pitch, retaining its yaw.
+    Gains above one are rejected to avoid accidentally amplifying compensation.
+    """
+    if attitude_mode not in ("yaw_only", "full_3d"):
+        raise ValueError(f"Invalid attitude_mode: {attitude_mode!r}")
+    if attitude_mode == "yaw_only" or roll_pitch_gain <= 0.0:
+        return compensate_ptz_yaw_only(ref_pose, cur_pose, ref_pan_deg, ref_tilt_deg, extrinsics)
+    if not math.isfinite(roll_pitch_gain) or roll_pitch_gain > 1.0:
+        raise ValueError("roll_pitch_gain must be finite and <= 1.0")
+    if roll_pitch_gain == 1.0:
+        return compensate_ptz_attitude_only(ref_pose, cur_pose, ref_pan_deg, ref_tilt_deg, extrinsics)
+
+    def scaled(pose: SlamPose6DoF) -> SlamPose6DoF:
+        roll, pitch, yaw = pose.rpy_deg()
+        q = rot_to_quat(rpy_deg_to_rot(roll * roll_pitch_gain, pitch * roll_pitch_gain, yaw))
+        return SlamPose6DoF(pose.x, pose.y, pose.z, *q)
+
+    return compensate_ptz_attitude_only(scaled(ref_pose), scaled(cur_pose), ref_pan_deg, ref_tilt_deg, extrinsics)
+
+
 def compensate_ptz_with_depth(
     ref_pose: SlamPose6DoF,
     cur_pose: SlamPose6DoF,
