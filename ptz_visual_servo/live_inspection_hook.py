@@ -128,6 +128,36 @@ def _grab_visible(control, timeout_sec: float = 6.0) -> np.ndarray:
     raise RuntimeError("No visible frame in GetImages response")
 
 
+def _grab_rtsp(rtsp_url: str, *, timeout_sec: float = 3.0, drain_frames: int = 4) -> np.ndarray:
+    """Open a short-lived stream and decode only the last grabbed frame."""
+    deadline = time.monotonic() + timeout_sec
+    timeout_ms = max(1, int(timeout_sec * 1000))
+    cap = cv2.VideoCapture()
+    try:
+        # FFmpeg takes both timeouts at open. Check the total budget between blocking calls.
+        if not cap.open(rtsp_url, cv2.CAP_FFMPEG, [
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, timeout_ms,
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC, timeout_ms,
+        ]):
+            raise RuntimeError("Cannot open RTSP stream")
+        for _ in range(max(1, int(drain_frames))):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("RTSP frame grab timed out")
+            if not cap.grab():
+                raise RuntimeError("Cannot grab RTSP frame")
+        ok, frame = cap.retrieve()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("RTSP frame grab timed out")
+        if not ok or frame is None or not frame.size:
+            raise RuntimeError("Cannot decode RTSP frame")
+        return frame
+    except cv2.error:
+        # Native diagnostics may include the full source URL.
+        raise RuntimeError("OpenCV RTSP capture failed") from None
+    finally:
+        cap.release()
+
+
 def _call_point_to_image(control, u: float, v: float, w: int, h: int, settle_sec: float = 1.0,
                          timeout_sec: float = 5.0) -> dict:
     node, rclpy, _, (cli_p2i, P2ISrv) = _get_shared_ros_clients(control)
@@ -210,7 +240,7 @@ class LiveInspectionHook:
     of physical motion is attempted. Configuration is reloaded on each handle().
     """
 
-    def __init__(self, *, slam_client=None, grab_visible=None, call_point_to_image=None,
+    def __init__(self, *, slam_client=None, grab_visible=None, grab_rtsp=None, call_point_to_image=None,
                  move_ptz=None, hook_config_path=None, cam_config_path=None,
                  project_root=None, localizer=None, clock=None):
         self.root = Path(project_root or os.environ.get("PTZ_VS_PROJECT_ROOT", PROJECT_ROOT)).resolve()
@@ -221,6 +251,7 @@ class LiveInspectionHook:
         self.cam_path = Path(cam_config_path) if cam_config_path else self.root / "config" / "unitree_b2_hikmicro.json"
         self.slam = slam_client
         self.grab = grab_visible or _grab_visible
+        self.grab_rtsp = grab_rtsp or _grab_rtsp
         self.p2i = call_point_to_image or _call_point_to_image
         self.move = move_ptz or _move_ptz_precise
         self.localizer = localizer
@@ -231,12 +262,30 @@ class LiveInspectionHook:
         return self.budget - (self.clock() - self.started)
 
     def _move(self, control, pan, tilt, zoom, **kwargs):
-        kwargs.setdefault("timeout", max(0.1, min(8.0, self.remaining())))
+        kwargs.setdefault("timeout", max(0.1, min(self.move_timeout_cap, self.remaining())))
         return self.move(control, pan, tilt, zoom, **kwargs)
 
     def _grab(self, control, *, required=False):
-        timeout = 6.0 if required else max(0.1, min(6.0, self.remaining()))
-        return self.grab(control, timeout_sec=timeout)
+        def timeout(limit):
+            return limit if required else max(0.1, min(limit, self.remaining()))
+
+        source = "ros_service"
+        if self.rtsp_url:
+            try:
+                frame = self.grab_rtsp(self.rtsp_url, timeout_sec=timeout(3.0),
+                                       drain_frames=int(self.cfg.get("rtsp_drain_frames", 4)))
+            except Exception as exc:
+                if self.image_source != "auto":
+                    raise
+                _logger.warning("RTSP grab failed (%s), falling back to ROS service", type(exc).__name__)
+                source = "rtsp_fallback_ros_service"
+            else:
+                self.image_source_used = "rtsp"
+                return frame
+        # Recompute the remaining budget after a failed RTSP attempt.
+        frame = self.grab(control, timeout_sec=timeout(6.0))
+        self.image_source_used = source
+        return frame
 
     def _save(self, path, image):
         _save_jpeg(path, image, int(self.cfg.get("jpeg_quality", 82)))
@@ -264,6 +313,19 @@ class LiveInspectionHook:
         self.started = self.clock()
         self.budget = float(cfg.get("max_hook_budget_sec", 12.0))
         self.min_servo_budget = float(cfg.get("min_servo_budget_sec", 6.0))
+        self.move_timeout_cap = float(cfg.get("move_timeout_cap_sec", 12.0))
+        caller_timeout = data.get("timeout")
+        if isinstance(caller_timeout, (int, float)) and not isinstance(caller_timeout, bool) and caller_timeout > 0:
+            self.move_timeout_cap = min(self.move_timeout_cap, max(8.0, caller_timeout - 2.0))
+        self.image_source = cfg.get("image_source", "ros_service")
+        self.image_source_used = None
+        self.rtsp_url = ""
+        if self.image_source in ("rtsp", "auto"):
+            self.rtsp_url = (os.environ.get("PTZ_VS_RTSP_URL") or cfg.get("rtsp_url") or "").strip()
+            if self.image_source == "rtsp" and not self.rtsp_url:
+                raise ValueError("RTSP requires PTZ_VS_RTSP_URL or rtsp_url")
+        elif self.image_source != "ros_service":
+            raise ValueError("image_source must be ros_service, rtsp or auto")
         self.runs = self.root / "captures" / "live_runs"
         _ensure_file_logger(self.runs)
         cam = json.loads(self.cam_path.read_text(encoding="utf-8"))
@@ -273,10 +335,13 @@ class LiveInspectionHook:
             osd_boxes_norm=cam.get("camera", {}).get("osd_mask_boxes_norm", []),
             work_scale=float(cfg.get("work_scale", 0.5)), min_inliers=12, detector="sift",
         )
-        slam = self.slam or ReadOnlySlamClient(
-            ws_url=str(cfg.get("slam_ws_url", cam.get("pose", {}).get("ws_url", "ws://192.168.123.162:18082"))),
-            timeout_sec=max(0.1, min(2.0, self.remaining())),
-        )
+        slam = self.slam
+        if slam is None:
+            slam_url = cfg.get("slam_ws_url", cam.get("pose", {}).get("ws_url"))
+            slam = ReadOnlySlamClient(
+                timeout_sec=max(0.1, min(2.0, self.remaining())),
+                **({"ws_url": str(slam_url)} if slam_url is not None else {}),
+            )
         pose, safety = slam.get_pose_and_safety()
         roll, pitch, yaw = pose.rpy_deg()
         tp = safety.get("target_pose")
@@ -316,11 +381,14 @@ class LiveInspectionHook:
         control = ops.control
         servo_min = float(cfg.get("visual_servo_min_zoom", 1.8))
         save_before = save and bool(cfg.get("save_before_comparison", False))
-        if hit is not None and (not set_zoom or zoom >= servo_min):
+        # The fingerprint describes the nominal target even if navigation never started.
+        if hit is not None and valid and (not set_zoom or zoom >= servo_min):
             self._hit(control, hit, pose, roll, pan, tilt, zoom, set_zoom, save, save_before, out, record)
         else:
             self._new(control, registry, hit, query, pose, nominal, valid, dist, yaw_err, roll, pitch,
                       pan, tilt, zoom, set_zoom, servo_min, save, save_before, out, record)
+        if self.image_source_used is not None:
+            record["image_source_used"] = self.image_source_used
         record["elapsed_sec"] = round(self.clock() - self.started, 2)
         record["budget_exceeded"] = self.remaining() < 0
         self.record = record
@@ -403,13 +471,13 @@ class LiveInspectionHook:
                 nonlocal final_pos, cur_p, cur_t
                 # Safety recovery gets a complete service timeout even if the
                 # optional-work deadline expired during the preceding correction.
-                final_pos = self._move(control, *guard.revert_pose(), z, timeout=8.0)
+                final_pos = self._move(control, *guard.revert_pose(), z, timeout=self.move_timeout_cap)
                 cur_p, cur_t = float(final_pos["pan"]), float(final_pos["tilt"])
                 verify(required=True)
 
             iterations = max(1, int(self.cfg.get("max_iters_final" if is_final else "max_iters_low", 2 if is_final else 1)))
             for it in range(iterations):
-                if self.remaining() < 0:
+                if self.remaining() <= 0:
                     break
                 # Even a very small positive budget permits the first final measurement.
                 regressed = verify()
@@ -450,12 +518,12 @@ class LiveInspectionHook:
 
         final_zoom = zoom if set_zoom else float(stages[-1]["zoom_cmd"])
         if abs(float(final_pos["zoom"]) - final_zoom) > 0.15:
-            final_pos = self._move(control, cur_p, cur_t, final_zoom, timeout=8.0)
+            final_pos = self._move(control, cur_p, cur_t, final_zoom, timeout=self.move_timeout_cap)
             last_img = self._grab(control, required=True)
             last_match = self.loc.locate_target(refs[-1], last_img, tuple(stages[-1]["ref_point_px"]))
             if guard.observe(cur_p, cur_t, last_match):
                 regression = True
-                final_pos = self._move(control, *guard.revert_pose(), final_zoom, timeout=8.0)
+                final_pos = self._move(control, *guard.revert_pose(), final_zoom, timeout=self.move_timeout_cap)
                 last_img = self._grab(control, required=True)
                 last_match = self.loc.locate_target(refs[-1], last_img, tuple(stages[-1]["ref_point_px"]))
         after = last_match.err_px if last_match.ok else None

@@ -1,12 +1,18 @@
 {
   "enabled": true,
   "driver_mode": "point_to_image",
+  "image_source": "ros_service",
+  "rtsp_url": "",
+  "rtsp_drain_frames": 4,
   "min_zoom_to_intercept": 1.0,
   "visual_servo_min_zoom": 1.8,
   "max_feedforward_deg": 8.0,
   "max_servo_correction_deg": 6.0,
   "max_target_pose_dist_m": 0.8,
-  "max_hook_budget_sec": 12.0,
+  "move_timeout_cap_sec": 12.0,
+  "max_hook_budget_sec": 14.0,
+  "min_servo_budget_sec": 6.0,
+  "max_iters_final": 3,
   "save_before_comparison": false,
   "min_free_disk_gb": 5.0,
   "jpeg_quality": 82,
@@ -21,7 +27,6 @@
   "fp_zoom": 0.25,
   "attitude_mode": "yaw_only",
   "roll_pitch_gain": 0.0,
-  "min_servo_budget_sec": 6.0,
   "revert_on_regression": true,
   "regression_margin_px": 15.0
 }

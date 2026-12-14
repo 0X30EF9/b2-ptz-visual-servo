@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.summarize_live_runs import main, markdown, pct, summarize
+from scripts.summarize_live_runs import initial_err_px, main, markdown, pct, summarize
 
 
 class TestLiveRunSummary(unittest.TestCase):
@@ -45,6 +45,41 @@ class TestLiveRunSummary(unittest.TestCase):
             "slam_ff_autolearn": 1})
         self.assertIn("zero_iter_starved_count | 1", markdown(report))
         json.dumps(report, allow_nan=False)
+
+    def test_trace_pairs_and_navigation_counts_with_before_disabled(self):
+        hit = "registry_hit_visual_servo"
+        report = summarize([
+            {"route": hit, "nav_target_valid": True, "before_err_px": None,
+             "trace": [{"z": 1, "px": 10}, {"z": 4, "px": 540}, {"z": 4, "px": 42}],
+             "after_err_px": 18},
+            {"route": hit, "nav_target_valid": True, "trace": [{"px": 12}], "after_err_px": 24},
+            {"route": hit, "nav_target_valid": False, "trace": [{"px": 100}], "after_err_px": None},
+            {"route": hit, "trace": [], "after_err_px": 20},
+            {"route": "slam_ff_only", "nav_target_valid": False},
+        ])
+        stats = report["visual_servo_stats"]
+        self.assertEqual((report["valid_nav_count"], report["invalid_nav_count"]), (2, 2))
+        self.assertEqual((stats["valid_nav_count"], stats["invalid_nav_count"]), (2, 1))
+        self.assertIsNone(stats["before_err_px_median"])
+        self.assertIsNone(stats["before_err_px_p90"])
+        self.assertEqual(stats["initial_err_px_median"], 100)
+        self.assertEqual(stats["initial_err_px_p90"], 540)
+        self.assertEqual(stats["after_err_px_median"], 20)
+        self.assertEqual(stats["improved_count"], 1)
+        self.assertEqual(stats["regressed_count"], 1)
+        self.assertIn("All moves with invalid navigation | 2", markdown(report))
+        self.assertIn("visual_servo_stats.invalid_nav_count | 1", markdown(report))
+
+    def test_initial_error_prefers_before_then_final_zoom_then_any_numeric_sample(self):
+        self.assertEqual(initial_err_px({"before_err_px": 0, "trace": [{"px": 120}]}), 0)
+        self.assertEqual(initial_err_px({
+            "before_err_px": float("inf"),
+            "trace": [None, {"px": "5"}, {"z": 1, "px": 23}, {"z": 3, "px": False},
+                      {"z": 3, "px": float("nan")}, {"z": 3, "px": 50}, {"z": 3, "px": 15}],
+        }), 50)
+        self.assertEqual(initial_err_px({"trace": [{"z": 1, "px": 23}, {"z": 3, "px": None}]}), 23)
+        self.assertEqual(initial_err_px({"trace": [{"z": 1, "px": 0}, {"px": 15}]}), 0)
+        self.assertIsNone(initial_err_px({"trace": None}))
 
     def test_empty_null_nonfinite_and_quantiles(self):
         report = summarize([])

@@ -165,6 +165,48 @@ class TestLiveInspectionHook(unittest.TestCase):
                 self.assertEqual(record["slam_ff_delta_deg"], [0, 0])
                 self.assertEqual(record["outcome"], "slam_ff_only")
 
+    def test_invalid_nav_skips_known_template_and_learning(self):
+        self.known()
+        self.write_config(auto_learn=True, save_before_comparison=True, max_hook_budget_sec=30)
+        self.pose = NavTargetPose(3.75, 0, 0, -3.11).to_slam_pose()
+        with patch.object(live.LiveInspectionHook, "_hit") as hit:
+            record = self.invoke()
+        hit.assert_not_called()
+        self.localizer.locate_target.assert_not_called()
+        self.assertFalse(record["nav_target_valid"])
+        self.assertEqual(record["outcome"], "slam_ff_only")
+        self.assertEqual(record["slam_ff_delta_deg"], [0.0, 0.0])
+        self.assertIsNone(record["point_id"])
+        self.assertEqual(self.moves, [{"pan": 4.1, "tilt": -17.2, "zoom": 5.5}])
+
+    def test_large_slew_uses_shipped_move_timeout_and_budget(self):
+        config_path = Path(live.__file__).resolve().parents[1] / "config/live_hook.json"
+        self.command.update(pan=150.8, timeout=15)
+        self.move_cost = 8.5
+        # Avoid teaching a low-zoom stage, regardless of available disk space.
+        self.pose = NavTargetPose(0.25, 0, 0, 0).to_slam_pose()
+        record = self.invoke(hook_config_path=config_path)
+        self.assertEqual(self.move_timeouts, [12.0])
+        self.assertEqual(record["final_ptz"]["pan"], 150.8)
+        self.assertFalse(record["budget_exceeded"])
+
+    def test_move_timeout_respects_caller_config_and_remaining_budget(self):
+        self.write_config(max_hook_budget_sec=20)
+        self.invoke()
+        self.assertEqual(self.move_timeouts[-1], 12)
+        for caller, expected in ((12.5, 10.5), (5, 8), (0, 12), (-1, 12), ("10", 12), (True, 12)):
+            with self.subTest(timeout=caller):
+                self.command["timeout"] = caller
+                self.invoke()
+                self.assertEqual(self.move_timeouts[-1], expected)
+        self.command["timeout"] = 15
+        self.write_config(move_timeout_cap_sec=9)
+        self.invoke()
+        self.assertEqual(self.move_timeouts[-1], 9)
+        self.write_config(max_hook_budget_sec=2)
+        self.invoke()
+        self.assertEqual(self.move_timeouts[-1], 2)
+
     def test_autolearn_publishes_readable_generation_before_registry(self):
         self.write_config(auto_learn=True)
         record = self.invoke()
@@ -206,6 +248,56 @@ class TestLiveInspectionHook(unittest.TestCase):
         self.assertEqual(record["route"], "slam_ff_only")
         self.assertEqual(self.grabs, 0)
         self.assertFalse((self.root / "captures/live_point_registry.json").exists())
+
+    def test_default_ignores_rtsp_url_and_auto_without_url_uses_ros(self):
+        grab_rtsp = Mock()
+        with patch.dict(os.environ, PTZ_VS_RTSP_URL="rtsp://example.invalid/visible"):
+            self.assertEqual(self.invoke(grab_rtsp=grab_rtsp)["image_source_used"], "ros_service")
+        self.write_config(image_source="auto", rtsp_url="")
+        with patch.dict(os.environ, PTZ_VS_RTSP_URL=""):
+            self.assertEqual(self.invoke(grab_rtsp=grab_rtsp)["image_source_used"], "ros_service")
+        grab_rtsp.assert_not_called()
+        self.assertEqual(self.grab_timeouts, [6, 6])
+
+    def test_auto_rtsp_prefers_environment_and_passes_drain_count(self):
+        self.known()
+        self.write_config(image_source="auto", rtsp_url="rtsp://example.invalid/config", rtsp_drain_frames=2)
+        grab_rtsp = Mock(return_value=self.frame)
+        url = "rtsp://example.invalid/environment"
+        with patch.dict(os.environ, PTZ_VS_RTSP_URL=url):
+            record = self.invoke(grab_rtsp=grab_rtsp)
+        grab_rtsp.assert_called_once_with(url, timeout_sec=3.0, drain_frames=2)
+        self.assertEqual(self.grabs, 0)
+        self.assertEqual(record["outcome"], "aligned")
+        self.assertEqual(record["image_source_used"], "rtsp")
+        self.assertNotIn(url, json.dumps(record))
+
+    def test_auto_rtsp_falls_back_with_remaining_time_without_logging_url(self):
+        url = "rtsp://example.invalid/visible"
+        self.write_config(image_source="auto", rtsp_url=url, max_hook_budget_sec=4)
+
+        def failed_grab(source, **kwargs):
+            self.now += 1.5
+            raise TimeoutError(source)
+
+        grab_rtsp = Mock(side_effect=failed_grab)
+        with patch.dict(os.environ, PTZ_VS_RTSP_URL=""), self.assertLogs(live._logger, "WARNING") as logs:
+            record = self.invoke(grab_rtsp=grab_rtsp)
+        grab_rtsp.assert_called_once_with(url, timeout_sec=3.0, drain_frames=4)
+        self.assertEqual(self.grab_timeouts, [2.5])
+        self.assertEqual(record["image_source_used"], "rtsp_fallback_ros_service")
+        self.assertNotIn(url, str(logs.output) + json.dumps(record))
+
+    def test_rtsp_requires_url_before_motion_and_does_not_fall_back(self):
+        self.write_config(image_source="rtsp")
+        with patch.dict(os.environ, PTZ_VS_RTSP_URL=""):
+            with self.assertRaisesRegex(ValueError, "rtsp_url"):
+                self.invoke()
+            self.assertEqual(self.moves, [])
+            self.write_config(rtsp_url="rtsp://example.invalid/visible")
+            with self.assertRaises(TimeoutError):
+                self.invoke(grab_rtsp=Mock(side_effect=TimeoutError))
+        self.assertEqual(self.grabs, 0)
 
     def test_known_wide_angle_takes_feedforward_without_relearning(self):
         self.command["zoom"] = 1
@@ -276,6 +368,36 @@ class TestLiveInspectionHook(unittest.TestCase):
         self.assertEqual(self.p2i_calls, 2)
         self.assertFalse(record["regression_reverted"])
 
+    def test_omitted_final_limit_keeps_two_corrections(self):
+        self.known()
+        self.matches(540, 130, 42)
+        record = self.invoke()
+        self.assertEqual(self.p2i_calls, 2)
+        self.assertEqual(record["after_err_px"], 42)
+        self.assertEqual(record["outcome"], "out_of_tolerance")
+
+    def test_third_final_correction_converges_when_budget_allows(self):
+        self.known()
+        self.write_config(max_iters_final=3, max_hook_budget_sec=14)
+        self.matches(540, 130, 42, 18)
+        self.grab_cost = 2
+        record = self.invoke()
+        self.assertEqual([step["px"] for step in record["trace"]], [540, 130, 42])
+        self.assertEqual(self.p2i_calls, 3)
+        self.assertEqual(record["after_err_px"], 18)
+        self.assertEqual(record["outcome"], "aligned")
+
+    def test_deadline_after_second_correction_still_verifies_without_a_third(self):
+        self.known()
+        self.write_config(max_iters_final=3, max_hook_budget_sec=3)
+        self.move_cost = 1  # Initial slew and two corrections consume the entire budget.
+        self.matches(540, 130, 42)
+        record = self.invoke()
+        self.assertEqual(self.p2i_calls, 2)
+        self.assertEqual(self.grab_timeouts, [2, 1, 6])
+        self.assertEqual(record["after_err_px"], 42)
+        self.assertEqual(record["outcome"], "out_of_tolerance")
+
     def test_field_260_to_332_regression_reverts_on_next_iteration(self):
         self.known()
         self.matches(260, 332, 260)
@@ -284,6 +406,7 @@ class TestLiveInspectionHook(unittest.TestCase):
         self.assertEqual(record["outcome"], "regression_reverted")
         self.assertEqual(record["final_ptz"], {"pan": 4.1, "tilt": -17.2, "zoom": 5.5})
         self.assertEqual(record["after_err_px"], 260)
+        self.assertEqual(self.move_timeouts[-1], 12)
 
     def test_field_182_to_194_regression_uses_configured_margin_post_step(self):
         self.known()
@@ -382,7 +505,7 @@ class TestLiveInspectionHook(unittest.TestCase):
 
     def test_last_correction_is_verified_after_deadline(self):
         self.known()
-        self.write_config(max_hook_budget_sec=1, max_iters_final=1)
+        self.write_config(max_hook_budget_sec=1, max_iters_final=1, move_timeout_cap_sec=8)
         self.grab_cost = 0.7
         self.matches(260, 332, 260)
         record = self.invoke()
@@ -446,6 +569,33 @@ class TestLiveInspectionHook(unittest.TestCase):
 
 
 class TestLiveHardwareBoundaries(unittest.TestCase):
+    def test_rtsp_drains_then_decodes_once_and_releases(self):
+        frame = np.zeros((12, 20, 3), np.uint8)
+        with patch.object(cv2, "VideoCapture") as capture:
+            cap = capture.return_value
+            cap.retrieve.return_value = (True, frame)
+            image = live._grab_rtsp("rtsp://example.invalid/visible", timeout_sec=1.5)
+        self.assertIs(image, frame)
+        self.assertEqual(cap.open.call_args.args[2], [
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 1500, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 1500,
+        ])
+        self.assertEqual(cap.grab.call_count, 4)
+        cap.retrieve.assert_called_once_with()
+        cap.release.assert_called_once_with()
+
+    def test_rtsp_releases_on_failure_or_timeout(self):
+        for failure in ("open", "grab", "retrieve", "timeout"):
+            with self.subTest(failure=failure), patch.object(cv2, "VideoCapture") as capture:
+                cap = capture.return_value
+                cap.open.return_value = failure != "open"
+                cap.grab.return_value = failure != "grab"
+                cap.retrieve.return_value = (False, None)
+                now = 4 if failure == "timeout" else 0
+                with patch.object(live.time, "monotonic", side_effect=[0] + [now] * 5):
+                    with self.assertRaises(TimeoutError if failure == "timeout" else RuntimeError):
+                        live._grab_rtsp("rtsp://example.invalid/visible")
+                cap.release.assert_called_once_with()
+
     def test_precise_move_retries_and_refuses_missing_feedback(self):
         control = Mock()
         control.ptz_control.side_effect = [False, True]

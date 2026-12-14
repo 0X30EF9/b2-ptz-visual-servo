@@ -27,6 +27,34 @@ def _number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def initial_err_px(row):
+    """Prefer a before comparison, then the first measurement at the final zoom."""
+    before = row.get("before_err_px")
+    if _number(before):
+        return before
+    trace = row.get("trace")
+    if not isinstance(trace, list) or not trace:
+        return None
+    final_zoom = trace[-1].get("z") if isinstance(trace[-1], dict) else None
+    first = None
+    for entry in trace:
+        if not isinstance(entry, dict) or not _number(entry.get("px")):
+            continue
+        if final_zoom is not None and entry.get("z") == final_zoom:
+            return entry["px"]
+        if first is None:
+            first = entry["px"]
+    return first
+
+
+def _nav_counts(rows):
+    # Legacy logs without a navigation flag contribute to neither count.
+    return {
+        "valid_nav_count": sum(r.get("nav_target_valid") is True for r in rows),
+        "invalid_nav_count": sum(r.get("nav_target_valid") is False for r in rows),
+    }
+
+
 def infer_outcome(row):
     outcome = row.get("outcome")
     if isinstance(outcome, dict):
@@ -47,26 +75,31 @@ def infer_outcome(row):
 
 def summarize(rows):
     visual = [r for r in rows if r.get("route") == "registry_hit_visual_servo"]
-    paired = [r for r in visual if _number(r.get("before_err_px")) and _number(r.get("after_err_px"))]
+    errors = [(initial_err_px(r), r.get("after_err_px")) for r in visual]
+    initial = [start for start, _ in errors if start is not None]
+    paired = [(start, end) for start, end in errors if start is not None and _number(end)]
     before = [r["before_err_px"] for r in visual if _number(r.get("before_err_px"))]
-    after = [r["after_err_px"] for r in visual if _number(r.get("after_err_px"))]
+    after = [end for _, end in errors if _number(end)]
     elapsed = [r["elapsed_sec"] for r in rows if _number(r.get("elapsed_sec"))]
     collisions = [r for r in rows if _number(r.get("fp_score")) and r["fp_score"] >= 0.5]
     timestamps = sorted(r["timestamp"] for r in rows if r.get("timestamp"))
     return {
         "total_intercepted_moves": len(rows),
+        **_nav_counts(rows),
         "time_range": [timestamps[0], timestamps[-1]] if timestamps else [],
         "routes": dict(Counter(r.get("route", "unknown") for r in rows)),
         "outcomes": dict(Counter(infer_outcome(r) for r in rows)),
         "visual_servo_stats": {
             "count": len(visual),
-            "improved_count": sum(r["after_err_px"] < r["before_err_px"] for r in paired),
-            "regressed_count": sum(r["after_err_px"] > r["before_err_px"] for r in paired),
+            **_nav_counts(visual),
+            "improved_count": sum(end < start for start, end in paired),
+            "regressed_count": sum(end > start for start, end in paired),
             "match_failed_count": sum(not _number(r.get("after_err_px")) or r.get("final_match_ok") is False for r in visual),
             "zero_iter_starved_count": sum(r.get("trace") == [] for r in visual),
             "guardrail_triggered": sum(bool(r.get("guardrail_triggered")) for r in visual),
             "regression_reverted": sum(bool(r.get("regression_reverted")) for r in visual),
             "before_err_px_median": pct(before, 0.5), "before_err_px_p90": pct(before, 0.9),
+            "initial_err_px_median": pct(initial, 0.5), "initial_err_px_p90": pct(initial, 0.9),
             "after_err_px_median": pct(after, 0.5), "after_err_px_p90": pct(after, 0.9),
         },
         "suspected_fp_collisions": {
@@ -86,6 +119,8 @@ def markdown(report):
 
     lines = ["| Metric | Value |", "| --- | --- |",
              f"| Total intercepted moves | {report['total_intercepted_moves']} |",
+             f"| All moves with valid navigation | {report['valid_nav_count']} |",
+             f"| All moves with invalid navigation | {report['invalid_nav_count']} |",
              f"| Time range | {' → '.join(report['time_range']) or '—'} |"]
     for group in ("routes", "outcomes", "visual_servo_stats", "elapsed_sec"):
         for key, value in report[group].items():

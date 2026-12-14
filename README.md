@@ -8,7 +8,7 @@
 
 ---
 
-## 现场巡检可靠性配置（2026-12-10 数据迭代）
+## 现场巡检可靠性配置（2026-12-14 数据迭代）
 
 核心控制器的 `servo.attitude_mode` 默认 `"full_3d"`、`roll_pitch_gain=1.0`，保持原有姿态前馈行为。未完成 roll/pitch 外参标定的现场建议使用 `"yaw_only"`（tilt 保持示教角）；`slam_mode="yaw_only"` 可直接覆盖模式。`full_3d` 的 `0 < roll_pitch_gain < 1` 缩放两次位姿的 roll/pitch，`<=0` 等同 yaw-only。ROS 无模板前馈同样读取此配置。
 
@@ -28,18 +28,21 @@ if handled is None:
 
 配置每次调用重新读取：默认项目根目录为模块上两级，先查根目录 `live_hook.json`，不存在时查 [`config/live_hook.json`](config/live_hook.json)。可用 `PTZ_VS_PROJECT_ROOT`、`PTZ_VS_HOOK_CONFIG` 覆盖；相机配置默认 `config/unitree_b2_hikmicro.json`。hook 默认 yaw-only / gain=0、严格指纹、`max_servo_correction_deg=6`，已知点使用当前双掩膜零均值 NCC 和歧义拒绝逻辑；新点仅在导航距离、yaw、roll/pitch 和磁盘空间均通过质量门限后学习，并在模板完整发布后注册。
 
-`save_before_comparison=false` 默认省略诊断抓图。开启时，只有剩余时间大于预计诊断耗时（`before_capture_estimate_sec` 默认 6 秒）加 `min_servo_budget_sec=6` 才采集；`max_hook_budget_sec=12` 限制可选工作和新纠偏。低倍级不会消耗最后 6 秒预留；末级循环进入时尚未超时，至少测量一次（默认末级 2 次、低倍级 1 次）。最后一次移动必须验证，收敛帧直接复用。硬件在途调用、必要回退和最终验证可能超过预算，`budget_exceeded` 显式记录这一点。该预算不是硬实时超时保证。
+- 指纹命中后，**仅在 `nav_target_valid=true` 时允许视觉伺服**。缺少目标位姿或距目标超过 `max_target_pose_dist_m`（默认 0.8 米）时按原指令转动，记录 `slam_ff_only`，前馈修正为零，跳过模板匹配和学习。
+- **单次移动上限** `move_timeout_cap_sec` 默认 12 秒。调用方传入正数 `timeout` 时，上限取配置值与 `max(8, timeout - 2)` 的较小值。普通移动还受剩余预算限制，安全回退和倍率恢复使用完整上限。
+- 随附配置将**末级纠偏次数**设为 `max_iters_final=3`，旧配置省略此项时仍为 2 次。总预算 `max_hook_budget_sec=14` 秒，剩余时间不超过 `min_servo_budget_sec=6` 秒时跳过低倍级。预算耗尽后停止新纠偏，仍验证最后一次移动。在途调用、回退和验证可能超时，由 `budget_exceeded` 标记。诊断抓图默认关闭，开启 `save_before_comparison` 后仅在剩余时间超过预计抓图耗时（`before_capture_estimate_sec` 默认 6 秒）加预留预算时执行。
+- **抓图来源** `image_source` 默认 `"ros_service"`。选择 `"rtsp"` 时须设置环境变量 `PTZ_VS_RTSP_URL` 或本地 `rtsp_url`（环境变量优先，请勿提交凭据）。OpenCV 通过 FFmpeg 连续抓取 `rtsp_drain_frames` 帧（默认 4），只取最后一帧。`"auto"` 在地址为空时直接使用 ROS，RTSP 失败时告警并回退到 ROS。`image_source_used` 记录最后一帧的来源，回退时为 `rtsp_fallback_ros_service`。
 
 hook 在 `captures/live_runs/` 保存轮转日志、`summary.jsonl`、可选图片和元数据；模板及索引分别在 `captures/live_specs/`、`captures/live_point_registry.json`。显式 `outcome` 为 `aligned`、`out_of_tolerance`、`target_not_found`、`guardrail_reverted`、`regression_reverted`、`slam_ff_only` 或 `slam_ff_autolearn`。回退标记说明执行过保护动作，实际最终匹配见 `final_match_ok` / `after_err_px`。
 
-离线测试可向 `handle_move_to_angle(..., **dependencies)` 或 `LiveInspectionHook` 注入 `slam_client`、`grab_visible`、`call_point_to_image`、`move_ptz`、`hook_config_path`、`cam_config_path`、`project_root`，以及 `localizer` / 单调时钟 `clock`。硬件回调签名与模块内对应 helper 相同；硬件失败抛出异常，由调度端记录，避免已经部分执行的动作被盲目重试。
+离线测试可向 `handle_move_to_angle(..., **dependencies)` 或 `LiveInspectionHook` 注入 `slam_client`、`grab_visible`、`grab_rtsp`、`call_point_to_image`、`move_ptz`、`hook_config_path`、`cam_config_path`、`project_root`，以及 `localizer` / 单调时钟 `clock`。硬件回调签名与模块内对应 helper 相同。硬件失败抛出异常，由调度端记录，避免已经部分执行的动作被盲目重试。
 
 ```bash
 python scripts/summarize_live_runs.py --jsonl captures/live_runs/summary.jsonl
 python scripts/summarize_live_runs.py --jsonl captures/live_runs/summary.jsonl --markdown
 ```
 
-汇总兼容旧日志和新 schema：统计路线、结果、匹配失败、空迭代、回退、误差分位数、耗时和 `fp_score>=0.5` 疑似碰撞样例。improved/regressed 仅统计 before/after 都有效的记录（默认关闭 before 后不进入这组比较）；match_failed 统计最终失配，zero_iter_starved 统计命中记录的 `trace: []`，分位数采用标准中位数和最近秩 P90。高指纹分数仅作为人工复核线索。
+汇总保留原有 before/after 分位数。`initial_err_px` 优先取 `before_err_px`，缺失时取 `trace` 中末级倍率的首个有效像素误差，再回退到任意倍率的首个有效值。仅当初始和最终误差都有效时才计入改善或退化。导航有效和无效次数分别统计全部记录及视觉伺服子集，缺少标记的旧记录不计入两者。分位数采用标准中位数和最近秩 P90。`fp_score>=0.5` 仅提示人工复核疑似碰撞。
 
 ---
 
