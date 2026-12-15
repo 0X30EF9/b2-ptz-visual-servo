@@ -4,10 +4,13 @@ import base64
 import json
 import os
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import URLError
 
 import cv2
 import numpy as np
@@ -25,6 +28,13 @@ def matched(error):
 
 class TestLiveInspectionHook(unittest.TestCase):
     def setUp(self):
+        # Never use the operator's camera URLs, credentials or live hook config.
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in tuple(os.environ):
+            if key.startswith("PTZ_VS_"):
+                del os.environ[key]
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -249,15 +259,134 @@ class TestLiveInspectionHook(unittest.TestCase):
         self.assertEqual(self.grabs, 0)
         self.assertFalse((self.root / "captures/live_point_registry.json").exists())
 
-    def test_default_ignores_rtsp_url_and_auto_without_url_uses_ros(self):
-        grab_rtsp = Mock()
-        with patch.dict(os.environ, PTZ_VS_RTSP_URL="rtsp://example.invalid/visible"):
-            self.assertEqual(self.invoke(grab_rtsp=grab_rtsp)["image_source_used"], "ros_service")
-        self.write_config(image_source="auto", rtsp_url="")
-        with patch.dict(os.environ, PTZ_VS_RTSP_URL=""):
-            self.assertEqual(self.invoke(grab_rtsp=grab_rtsp)["image_source_used"], "ros_service")
+    def test_default_ignores_camera_urls_and_auto_without_urls_uses_ros(self):
+        snapshot, grab_rtsp = Mock(), Mock()
+        with patch.dict(os.environ, PTZ_VS_RTSP_URL="rtsp://example.invalid/visible",
+                        PTZ_VS_SNAPSHOT_URL="http://example.invalid/picture"):
+            record = self.invoke(grab_http_snapshot=snapshot, grab_rtsp=grab_rtsp)
+            self.assertEqual(record["image_source_used"], "ros_service")
+        self.write_config(image_source="auto")
+        record = self.invoke(grab_http_snapshot=snapshot, grab_rtsp=grab_rtsp)
+        self.assertEqual(record["image_source_used"], "ros_service")
+        snapshot.assert_not_called()
         grab_rtsp.assert_not_called()
         self.assertEqual(self.grab_timeouts, [6, 6])
+
+    def test_unknown_image_source_rejected_before_motion(self):
+        self.write_config(image_source="unsupported")
+        with self.assertRaisesRegex(ValueError, "image_source"):
+            self.invoke()
+        self.assertEqual(self.moves, [])
+
+    def test_http_snapshot_config_and_environment_precedence(self):
+        url = "http://example.invalid/config"
+        env_url = "http://example.invalid/environment"
+        self.write_config(image_source="http_snapshot", snapshot_url=f" {url} ",
+                          snapshot_username="config-user", snapshot_password="config-pass",
+                          http_snapshot_timeout_sec=1.25, rtsp_url="rtsp://example.invalid/visible")
+        grab_rtsp = Mock()
+        for env, expected_url, username, password in (
+            ({}, url, "config-user", "config-pass"),
+            (dict(PTZ_VS_SNAPSHOT_URL=f" {env_url} ", PTZ_VS_SNAPSHOT_USERNAME="env-user",
+                  PTZ_VS_SNAPSHOT_PASSWORD="env-pass"), env_url, "env-user", "env-pass"),
+            (dict(PTZ_VS_SNAPSHOT_URL="", PTZ_VS_SNAPSHOT_USERNAME="", PTZ_VS_SNAPSHOT_PASSWORD=""),
+             url, "", ""),
+        ):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                snapshot = Mock(return_value=self.frame)
+                record = self.invoke(grab_http_snapshot=snapshot, grab_rtsp=grab_rtsp)
+                snapshot.assert_called_once_with(expected_url, username=username, password=password, timeout_sec=1.25)
+                self.assertEqual(record["image_source_used"], "http_snapshot")
+        grab_rtsp.assert_not_called()
+        self.assertEqual(self.grabs, 0)
+
+    def test_http_snapshot_requires_url_before_motion_and_does_not_fall_back(self):
+        self.write_config(image_source="http_snapshot", snapshot_url="  ", rtsp_url="rtsp://example.invalid/visible")
+        with self.assertRaisesRegex(ValueError, "http_snapshot requires PTZ_VS_SNAPSHOT_URL or snapshot_url"):
+            self.invoke()
+        self.assertEqual(self.moves, [])
+        self.write_config(snapshot_url="http://example.invalid/picture")
+        grab_rtsp = Mock()
+        with self.assertRaises(TimeoutError):
+            self.invoke(grab_http_snapshot=Mock(side_effect=TimeoutError), grab_rtsp=grab_rtsp)
+        grab_rtsp.assert_not_called()
+        self.assertEqual(self.grabs, 0)
+
+    def test_auto_prefers_http_snapshot_for_visual_servo(self):
+        self.known()
+        url = "http://example.invalid/picture"
+        self.write_config(image_source="auto", snapshot_url=url, rtsp_url="rtsp://example.invalid/visible")
+        snapshot, grab_rtsp = Mock(return_value=self.frame), Mock()
+        record = self.invoke(grab_http_snapshot=snapshot, grab_rtsp=grab_rtsp)
+        snapshot.assert_called_once_with(url, username="", password="", timeout_sec=3.0)
+        grab_rtsp.assert_not_called()
+        self.assertEqual(self.grabs, 0)
+        self.assertEqual(record["outcome"], "aligned")
+        self.assertEqual(record["image_source_used"], "http_snapshot")
+        self.assertNotIn(url, json.dumps(record))
+
+    def test_auto_retries_snapshot_for_required_verification_via_wrapper(self):
+        self.known()
+        self.matches(260, 20)
+        url = "http://example.invalid/picture"
+        self.write_config(image_source="auto", snapshot_url=url, http_snapshot_timeout_sec=2,
+                          max_hook_budget_sec=1, max_iters_final=1)
+        self.move_cost = 0.5  # Initial slew plus correction exhaust the optional budget.
+        snapshot = Mock(side_effect=[TimeoutError, self.frame])
+        with self.assertLogs(live._logger, "WARNING"):
+            handled = live.handle_move_to_angle(
+                self.ops, self.command, project_root=self.root, slam_client=self.slam, localizer=self.localizer,
+                move_ptz=self.move, call_point_to_image=self.p2i, grab_http_snapshot=snapshot,
+                grab_visible=self.grab, clock=lambda: self.now,
+            )
+        self.assertTrue(handled)
+        self.assertEqual([call.kwargs["timeout_sec"] for call in snapshot.call_args_list], [0.5, 2.0])
+        self.assertEqual(self.grab_timeouts, [0.5])
+        record = json.loads((self.root / "captures/live_runs/summary.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(record["image_source_used"], "http_snapshot")
+        self.assertEqual(record["outcome"], "aligned")
+
+    def test_auto_snapshot_fallback_recomputes_time_and_redacts_failures(self):
+        url = "http://camera.invalid/picture?token=private-token"
+        rtsp_url = "rtsp://video-user:video-pass@stream.invalid/visible"
+        self.move_cost = 1
+
+        def failed_snapshot(source, **kwargs):
+            self.now += 1.25
+            raise TimeoutError(f"{source} {kwargs}")
+
+        def failed_rtsp(source, **kwargs):
+            self.now += 0.5
+            raise RuntimeError(source)
+
+        for rtsp, expected, ros_timeouts in (
+            ("ok", "http_snapshot_fallback_rtsp", []),
+            ("missing", "http_snapshot_fallback_ros_service", [1.25]),
+            ("failed", "http_snapshot_fallback_ros_service", [0.75]),
+        ):
+            with self.subTest(rtsp=rtsp):
+                self.grab_timeouts.clear()
+                self.write_config(image_source="auto", max_hook_budget_sec=3.5, snapshot_url=url,
+                                  snapshot_username="photo-user", snapshot_password="photo-pass",
+                                  rtsp_url="" if rtsp == "missing" else rtsp_url)
+                snapshot = Mock(side_effect=failed_snapshot)
+                grab_rtsp = Mock(side_effect=failed_rtsp if rtsp == "failed" else None, return_value=self.frame)
+                with self.assertLogs(live._logger, "WARNING") as logs:
+                    record = self.invoke(grab_http_snapshot=snapshot, grab_rtsp=grab_rtsp)
+                snapshot.assert_called_once_with(url, username="photo-user", password="photo-pass", timeout_sec=2.5)
+                if rtsp == "missing":
+                    grab_rtsp.assert_not_called()
+                else:
+                    grab_rtsp.assert_called_once_with(rtsp_url, timeout_sec=1.25, drain_frames=4)
+                self.assertEqual(self.grab_timeouts, ros_timeouts)
+                self.assertEqual(record["image_source_used"], expected)
+                self.assertIn("TimeoutError", logs.output[0])
+                if rtsp == "failed":
+                    self.assertIn("RuntimeError", logs.output[1])
+                output = str(logs.output) + json.dumps(record)
+                for secret in ("camera.invalid", "private-token", "photo-user", "photo-pass",
+                               "stream.invalid", "video-user", "video-pass"):
+                    self.assertNotIn(secret, output)
 
     def test_auto_rtsp_prefers_environment_and_passes_drain_count(self):
         self.known()
@@ -289,14 +418,15 @@ class TestLiveInspectionHook(unittest.TestCase):
         self.assertNotIn(url, str(logs.output) + json.dumps(record))
 
     def test_rtsp_requires_url_before_motion_and_does_not_fall_back(self):
-        self.write_config(image_source="rtsp")
-        with patch.dict(os.environ, PTZ_VS_RTSP_URL=""):
-            with self.assertRaisesRegex(ValueError, "rtsp_url"):
-                self.invoke()
-            self.assertEqual(self.moves, [])
-            self.write_config(rtsp_url="rtsp://example.invalid/visible")
-            with self.assertRaises(TimeoutError):
-                self.invoke(grab_rtsp=Mock(side_effect=TimeoutError))
+        self.write_config(image_source="rtsp", snapshot_url="http://example.invalid/picture")
+        snapshot = Mock()
+        with self.assertRaisesRegex(ValueError, "rtsp_url"):
+            self.invoke(grab_http_snapshot=snapshot)
+        self.assertEqual(self.moves, [])
+        self.write_config(rtsp_url="rtsp://example.invalid/visible")
+        with self.assertRaises(TimeoutError):
+            self.invoke(grab_http_snapshot=snapshot, grab_rtsp=Mock(side_effect=TimeoutError))
+        snapshot.assert_not_called()
         self.assertEqual(self.grabs, 0)
 
     def test_known_wide_angle_takes_feedforward_without_relearning(self):
@@ -569,6 +699,124 @@ class TestLiveInspectionHook(unittest.TestCase):
 
 
 class TestLiveHardwareBoundaries(unittest.TestCase):
+    def snapshot_server(self, body, *, challenge=None, status=200, stall=False):
+        requests = []
+        release = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                auth = self.headers.get("Authorization")
+                requests.append((self.path, self.headers["Host"], auth))
+                if challenge and not auth:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", challenge)
+                    self.end_headers()
+                    return
+                self.send_response(status)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if stall:
+                    release.wait(2)
+                    return
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = False
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        return f"127.0.0.1:{server.server_port}", requests
+
+    def test_http_snapshot_decodes_jpeg_without_proxy_or_rtsp(self):
+        image = np.random.default_rng(5).integers(0, 256, (240, 320, 3), dtype=np.uint8)
+        _, jpeg = cv2.imencode(".jpg", image)
+        host, requests = self.snapshot_server(jpeg.tobytes())
+        path = "/ISAPI/Streaming/channels/101/picture?size=full"
+        with patch("urllib.request.getproxies", side_effect=AssertionError("system proxies queried")), \
+                patch.object(cv2, "VideoCapture") as capture:
+            frame = live._grab_http_snapshot(f"http://{host}{path}#ignored")
+        np.testing.assert_array_equal(frame, cv2.imdecode(jpeg, cv2.IMREAD_COLOR))
+        self.assertEqual(requests, [(path, host, None)])
+        capture.assert_not_called()
+
+    def test_http_snapshot_basic_challenge_strips_userinfo_and_resolves_each_credential(self):
+        _, jpeg = cv2.imencode(".jpg", np.zeros((12, 20, 3), np.uint8))
+        host, requests = self.snapshot_server(jpeg.tobytes(), challenge='Basic realm="snapshot"')
+        path = "/channels/101/picture?size=full"
+        expected = "Basic " + base64.b64encode(b"viewer@unit:pa:ss%word").decode("ascii")
+        for userinfo, username, password in (
+            ("", "viewer@unit", "pa:ss%word"),
+            ("viewer%40unit:pa%3Ass%25word@", "", ""),
+            ("ignored:pa%3Ass%25word@", "viewer@unit", ""),
+            ("viewer%40unit:ignored@", "", "pa:ss%word"),
+        ):
+            with self.subTest(userinfo=userinfo):
+                requests.clear()
+                live._grab_http_snapshot(f"http://{userinfo}{host}{path}", username=username, password=password)
+                self.assertEqual(requests, [(path, host, None), (path, host, expected)])
+
+    def test_http_snapshot_digest_challenge(self):
+        _, jpeg = cv2.imencode(".jpg", np.zeros((12, 20, 3), np.uint8))
+        challenge = 'Digest realm="snapshot", nonce="test-nonce", qop="auth"'
+        host, requests = self.snapshot_server(jpeg.tobytes(), challenge=challenge)
+        live._grab_http_snapshot(f"http://{host}/channels/101/picture", username="viewer", password="test-pass")
+        self.assertEqual(len(requests), 2)
+        self.assertIsNone(requests[0][2])
+        auth = requests[1][2]
+        self.assertTrue(auth.startswith("Digest "))
+        self.assertIn('username="viewer"', auth)
+        self.assertIn('uri="/channels/101/picture"', auth)
+        self.assertIn('response="', auth)
+        self.assertNotIn("test-pass", auth)
+
+    def test_http_snapshot_redacts_http_decode_and_read_timeout_errors(self):
+        for name, body, options, expected in (
+            ("HTTP error", b"private-token", {"status": 500}, RuntimeError),
+            ("invalid JPEG", b"not a JPEG", {}, RuntimeError),
+            ("empty JPEG", b"", {}, RuntimeError),
+            ("read timeout", b"pending", {"stall": True}, TimeoutError),
+        ):
+            with self.subTest(name=name):
+                host, requests = self.snapshot_server(body, **options)
+                url = f"http://private-user:private-pass@{host}/private-path?token=private-token"
+                with self.assertRaises(expected) as caught:
+                    live._grab_http_snapshot(url, timeout_sec=0.3 if options.get("stall") else 3)
+                self.assertEqual(len(requests), 1)
+                for secret in ("http://", "127.0.0.1", "private-user", "private-pass", "private-path", "private-token"):
+                    self.assertNotIn(secret, str(caught.exception))
+                if caught.exception.__context__ is not None:
+                    self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_http_snapshot_total_deadline_and_timeout_floor(self):
+        with patch("urllib.request.build_opener") as opener, patch.object(live, "time") as clock:
+            # Both open and read take less than 0.1 s individually.
+            clock.monotonic.side_effect = [0.0, 0.06, 0.12]
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read1.return_value = b"delayed"
+            url = "http://camera.invalid/picture"
+            with self.assertRaises(TimeoutError):
+                live._grab_http_snapshot(url, timeout_sec=0)
+            opener.return_value.open.assert_called_once_with(url, timeout=0.1)
+            response.read1.assert_called_once()
+
+    def test_http_snapshot_redacts_url_errors_and_wrapped_timeout(self):
+        url = "http://private-user:private-pass@camera.invalid/private-path"
+        for reason, expected in ((OSError(url), RuntimeError), (TimeoutError(url), TimeoutError)):
+            with self.subTest(error=expected), patch("urllib.request.build_opener") as opener:
+                opener.return_value.open.side_effect = URLError(reason)
+                with self.assertRaises(expected) as caught:
+                    live._grab_http_snapshot(url)
+                self.assertNotIn("private", str(caught.exception))
+                self.assertNotIn("camera.invalid", str(caught.exception))
+                self.assertTrue(caught.exception.__suppress_context__)
+
     def test_rtsp_drains_then_decodes_once_and_releases(self):
         frame = np.zeros((12, 20, 3), np.uint8)
         with patch.object(cv2, "VideoCapture") as capture:

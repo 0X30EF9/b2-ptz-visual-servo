@@ -31,11 +31,14 @@ if handled is None:
 - 指纹命中后，**仅在 `nav_target_valid=true` 时允许视觉伺服**。缺少目标位姿或距目标超过 `max_target_pose_dist_m`（默认 0.8 米）时按原指令转动，记录 `slam_ff_only`，前馈修正为零，跳过模板匹配和学习。
 - **单次移动上限** `move_timeout_cap_sec` 默认 12 秒。调用方传入正数 `timeout` 时，上限取配置值与 `max(8, timeout - 2)` 的较小值。普通移动还受剩余预算限制，安全回退和倍率恢复使用完整上限。
 - 随附配置将**末级纠偏次数**设为 `max_iters_final=3`，旧配置省略此项时仍为 2 次。总预算 `max_hook_budget_sec=14` 秒，剩余时间不超过 `min_servo_budget_sec=6` 秒时跳过低倍级。预算耗尽后停止新纠偏，仍验证最后一次移动。在途调用、回退和验证可能超时，由 `budget_exceeded` 标记。诊断抓图默认关闭，开启 `save_before_comparison` 后仅在剩余时间超过预计抓图耗时（`before_capture_estimate_sec` 默认 6 秒）加预留预算时执行。
-- **抓图来源** `image_source` 默认 `"ros_service"`。选择 `"rtsp"` 时须设置环境变量 `PTZ_VS_RTSP_URL` 或本地 `rtsp_url`（环境变量优先，请勿提交凭据）。OpenCV 通过 FFmpeg 连续抓取 `rtsp_drain_frames` 帧（默认 4），只取最后一帧。`"auto"` 在地址为空时直接使用 ROS，RTSP 失败时告警并回退到 ROS。`image_source_used` 记录最后一帧的来源，回退时为 `rtsp_fallback_ros_service`。
+- **抓图来源** `image_source` 默认 `"ros_service"`。仅 `"auto"` 允许回退，按 `http_snapshot → rtsp → ros_service` 依次尝试，跳过未配置地址的通道。显式选择 HTTP 或 RTSP 时必须提供对应地址。
+  - `"http_snapshot"` 直接获取 JPEG（如 ISAPI 路径 `/ISAPI/Streaming/channels/101/picture`），支持 Digest / Basic 认证，不占用 RTSP 会话。`PTZ_VS_SNAPSHOT_URL`、`PTZ_VS_SNAPSHOT_USERNAME`、`PTZ_VS_SNAPSHOT_PASSWORD` 优先于本地 `snapshot_url`、`snapshot_username`、`snapshot_password`。`http_snapshot_timeout_sec` 默认 3 秒。
+  - `"rtsp"` 优先读取 `PTZ_VS_RTSP_URL`，其次读取 `rtsp_url`。OpenCV 通过 FFmpeg 连抓 `rtsp_drain_frames` 帧（默认 4），只解码最后一帧。请勿提交任何通道的凭据。
+  - `image_source_used` 记录最后一帧的来源（`http_snapshot`、`rtsp` 或 `ros_service`）。发生回退时记录首个失败通道和最终来源，取值为 `http_snapshot_fallback_rtsp`、`http_snapshot_fallback_ros_service` 或 `rtsp_fallback_ros_service`。
 
 hook 在 `captures/live_runs/` 保存轮转日志、`summary.jsonl`、可选图片和元数据；模板及索引分别在 `captures/live_specs/`、`captures/live_point_registry.json`。显式 `outcome` 为 `aligned`、`out_of_tolerance`、`target_not_found`、`guardrail_reverted`、`regression_reverted`、`slam_ff_only` 或 `slam_ff_autolearn`。回退标记说明执行过保护动作，实际最终匹配见 `final_match_ok` / `after_err_px`。
 
-离线测试可向 `handle_move_to_angle(..., **dependencies)` 或 `LiveInspectionHook` 注入 `slam_client`、`grab_visible`、`grab_rtsp`、`call_point_to_image`、`move_ptz`、`hook_config_path`、`cam_config_path`、`project_root`，以及 `localizer` / 单调时钟 `clock`。硬件回调签名与模块内对应 helper 相同。硬件失败抛出异常，由调度端记录，避免已经部分执行的动作被盲目重试。
+离线测试可向 `handle_move_to_angle(..., **dependencies)` 或 `LiveInspectionHook` 注入 `slam_client`、`grab_visible`、`grab_http_snapshot`、`grab_rtsp`、`call_point_to_image`、`move_ptz`、`hook_config_path`、`cam_config_path`、`project_root`，以及 `localizer` / 单调时钟 `clock`。硬件回调签名与模块内对应 helper 相同。硬件失败抛出异常，由调度端记录，避免已经部分执行的动作被盲目重试。
 
 ```bash
 python scripts/summarize_live_runs.py --jsonl captures/live_runs/summary.jsonl

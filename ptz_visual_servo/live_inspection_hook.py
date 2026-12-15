@@ -13,11 +13,15 @@ import logging
 import math
 import os
 import shutil
+import socket
 import threading
 import time
+import urllib.error
+import urllib.request
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import cv2
 import numpy as np
@@ -126,6 +130,60 @@ def _grab_visible(control, timeout_sec: float = 6.0) -> np.ndarray:
             if im is not None:
                 return im
     raise RuntimeError("No visible frame in GetImages response")
+
+
+def _grab_http_snapshot(url: str, *, username: str = "", password: str = "",
+                        timeout_sec: float = 3.0) -> np.ndarray:
+    """Fetch one camera image directly, without proxies or an RTSP session."""
+    timeout_sec = max(0.1, float(timeout_sec))
+    deadline = time.monotonic() + timeout_sec
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("Invalid HTTP snapshot endpoint")
+        username = username or unquote(parts.username or "")
+        password = password or unquote(parts.password or "")
+        # Keep the port and any IPv6 brackets, but never pass userinfo to urllib.
+        host_port = parts.netloc.rsplit("@", 1)[-1]
+        request_url = urlunsplit((parts.scheme, host_port, parts.path, parts.query, ""))
+        handlers = [urllib.request.ProxyHandler({})]
+        if username or password:
+            credentials = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+            credentials.add_password(None, f"{parts.scheme}://{host_port}/", username, password)
+            handlers.extend((urllib.request.HTTPDigestAuthHandler(credentials),
+                             urllib.request.HTTPBasicAuthHandler(credentials)))
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(request_url, timeout=timeout_sec) as response:
+            # A socket timeout alone allows a slow trickle of bytes indefinitely.
+            data = bytearray()
+            while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                chunk = response.read1(64 * 1024)
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            if response.length:
+                raise ValueError("Incomplete HTTP snapshot")
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise RuntimeError(f"HTTP snapshot failed (HTTP {exc.code})") from None
+    except Exception as exc:
+        # urllib may wrap connection timeouts. Never expose its URL-bearing diagnostics.
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            raise TimeoutError("HTTP snapshot timed out") from None
+        raise RuntimeError("HTTP snapshot request failed") from None
+
+    try:
+        frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error:
+        raise RuntimeError("Cannot decode HTTP snapshot") from None
+    if frame is None or not frame.size:
+        raise RuntimeError("Cannot decode HTTP snapshot")
+    return frame
 
 
 def _grab_rtsp(rtsp_url: str, *, timeout_sec: float = 3.0, drain_frames: int = 4) -> np.ndarray:
@@ -240,8 +298,8 @@ class LiveInspectionHook:
     of physical motion is attempted. Configuration is reloaded on each handle().
     """
 
-    def __init__(self, *, slam_client=None, grab_visible=None, grab_rtsp=None, call_point_to_image=None,
-                 move_ptz=None, hook_config_path=None, cam_config_path=None,
+    def __init__(self, *, slam_client=None, grab_visible=None, grab_http_snapshot=None, grab_rtsp=None,
+                 call_point_to_image=None, move_ptz=None, hook_config_path=None, cam_config_path=None,
                  project_root=None, localizer=None, clock=None):
         self.root = Path(project_root or os.environ.get("PTZ_VS_PROJECT_ROOT", PROJECT_ROOT)).resolve()
         explicit = hook_config_path or os.environ.get("PTZ_VS_HOOK_CONFIG")
@@ -251,6 +309,7 @@ class LiveInspectionHook:
         self.cam_path = Path(cam_config_path) if cam_config_path else self.root / "config" / "unitree_b2_hikmicro.json"
         self.slam = slam_client
         self.grab = grab_visible or _grab_visible
+        self.grab_http_snapshot = grab_http_snapshot or _grab_http_snapshot
         self.grab_rtsp = grab_rtsp or _grab_rtsp
         self.p2i = call_point_to_image or _call_point_to_image
         self.move = move_ptz or _move_ptz_precise
@@ -269,7 +328,21 @@ class LiveInspectionHook:
         def timeout(limit):
             return limit if required else max(0.1, min(limit, self.remaining()))
 
-        source = "ros_service"
+        failed_source = None
+        if self.snapshot_url:
+            try:
+                frame = self.grab_http_snapshot(
+                    self.snapshot_url, username=self.snapshot_username, password=self.snapshot_password,
+                    timeout_sec=timeout(self.http_snapshot_timeout_sec),
+                )
+            except Exception as exc:
+                if self.image_source != "auto":
+                    raise
+                _logger.warning("HTTP snapshot failed (%s), trying next source", type(exc).__name__)
+                failed_source = "http_snapshot"
+            else:
+                self.image_source_used = "http_snapshot"
+                return frame
         if self.rtsp_url:
             try:
                 frame = self.grab_rtsp(self.rtsp_url, timeout_sec=timeout(3.0),
@@ -278,13 +351,12 @@ class LiveInspectionHook:
                 if self.image_source != "auto":
                     raise
                 _logger.warning("RTSP grab failed (%s), falling back to ROS service", type(exc).__name__)
-                source = "rtsp_fallback_ros_service"
+                failed_source = failed_source or "rtsp"
             else:
-                self.image_source_used = "rtsp"
+                self.image_source_used = "http_snapshot_fallback_rtsp" if failed_source else "rtsp"
                 return frame
-        # Recompute the remaining budget after a failed RTSP attempt.
         frame = self.grab(control, timeout_sec=timeout(6.0))
-        self.image_source_used = source
+        self.image_source_used = f"{failed_source}_fallback_ros_service" if failed_source else "ros_service"
         return frame
 
     def _save(self, path, image):
@@ -318,14 +390,22 @@ class LiveInspectionHook:
         if isinstance(caller_timeout, (int, float)) and not isinstance(caller_timeout, bool) and caller_timeout > 0:
             self.move_timeout_cap = min(self.move_timeout_cap, max(8.0, caller_timeout - 2.0))
         self.image_source = cfg.get("image_source", "ros_service")
+        if self.image_source not in ("ros_service", "http_snapshot", "rtsp", "auto"):
+            raise ValueError("image_source must be ros_service, http_snapshot, rtsp or auto")
         self.image_source_used = None
+        self.snapshot_url = ""
+        if self.image_source in ("http_snapshot", "auto"):
+            self.snapshot_url = (os.environ.get("PTZ_VS_SNAPSHOT_URL") or cfg.get("snapshot_url") or "").strip()
+            if self.image_source == "http_snapshot" and not self.snapshot_url:
+                raise ValueError("http_snapshot requires PTZ_VS_SNAPSHOT_URL or snapshot_url")
+            self.snapshot_username = os.environ.get("PTZ_VS_SNAPSHOT_USERNAME", cfg.get("snapshot_username") or "")
+            self.snapshot_password = os.environ.get("PTZ_VS_SNAPSHOT_PASSWORD", cfg.get("snapshot_password") or "")
+            self.http_snapshot_timeout_sec = float(cfg.get("http_snapshot_timeout_sec", 3.0))
         self.rtsp_url = ""
         if self.image_source in ("rtsp", "auto"):
             self.rtsp_url = (os.environ.get("PTZ_VS_RTSP_URL") or cfg.get("rtsp_url") or "").strip()
             if self.image_source == "rtsp" and not self.rtsp_url:
                 raise ValueError("RTSP requires PTZ_VS_RTSP_URL or rtsp_url")
-        elif self.image_source != "ros_service":
-            raise ValueError("image_source must be ros_service, rtsp or auto")
         self.runs = self.root / "captures" / "live_runs"
         _ensure_file_logger(self.runs)
         cam = json.loads(self.cam_path.read_text(encoding="utf-8"))
@@ -423,7 +503,8 @@ class LiveInspectionHook:
             z = float(stage["zoom_cmd"])
             if abs(float(stage.get("zoom", z)) - z) > 0.15:
                 raise ValueError("Re-teach reference: recorded zoom differs from command")
-            img = cv2.imread(str(spec_dir / stage["image_file"]))
+            ref_path = spec_dir / stage["image_file"]
+            img = cv2.imread(str(ref_path)) if ref_path.is_file() else None
             if img is None:
                 raise OSError(f"Cannot load reference {stage['image_file']}")
             refs.append(img)
