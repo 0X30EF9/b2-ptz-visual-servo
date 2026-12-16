@@ -42,6 +42,14 @@ from .slam_client import ReadOnlySlamClient
 from .servo import AlignmentGuard, ServoConfig
 from .storage import template_generation, write_image
 from .vision import VisualLocalizer, draw_annotated_frame, make_comparison_grid
+from .zoom_settle import (
+    FocusSettleResult,
+    ZoomSettleConfig,
+    wait_for_focus_settle,
+    wait_for_zoom_arrival,
+    zoom_has_changed,
+    zoom_in_tolerance,
+)
 
 PROJECT_ROOT = Path(os.environ.get("PTZ_VS_PROJECT_ROOT", Path(__file__).resolve().parents[1]))
 HOOK_CONFIG_PATH = Path(os.environ.get("PTZ_VS_HOOK_CONFIG", PROJECT_ROOT / "live_hook.json"))
@@ -135,7 +143,9 @@ def _grab_visible(control, timeout_sec: float = 6.0) -> np.ndarray:
 def _grab_http_snapshot(url: str, *, username: str = "", password: str = "",
                         timeout_sec: float = 3.0) -> np.ndarray:
     """Fetch one camera image directly, without proxies or an RTSP session."""
-    timeout_sec = max(0.1, float(timeout_sec))
+    timeout_sec = float(timeout_sec)
+    if timeout_sec <= 0:
+        timeout_sec = 0.1
     deadline = time.monotonic() + timeout_sec
     try:
         parts = urlsplit(url)
@@ -246,43 +256,74 @@ def _move_ptz_precise(
     tol: float = 0.15,
     timeout: float = 8.0,
     settle_sec: float = 0.7,
+    zoom_settle_cfg: Optional[ZoomSettleConfig] = None,
+    grab_frame=None,
+    wait_focus: bool = False,
+    settle_result_out: Optional[dict] = None,
 ) -> dict:
-    deadline = time.monotonic() + timeout
+    clock = time.perf_counter
+    deadline = clock() + timeout
+    zcfg = zoom_settle_cfg or ZoomSettleConfig()
     pan = wrap_deg_360(pan)
     tilt = max(-90.0, min(90.0, float(tilt)))
     set_zoom = zoom is not None
     z_val = float(zoom) if set_zoom else 1.0
-    ok = control.ptz_control(
-        mode="angle",
-        pan=pan,
-        tilt=tilt,
-        zoom=z_val,
-        set_zoom=set_zoom,
-        wait_arrival=True,
-        tolerance=tol,
-        timeout=timeout,
-    )
-    remaining = deadline - time.monotonic()
-    if not ok and remaining > 0:
-        ok = control.ptz_control(
-            mode="angle",
-            pan=pan,
-            tilt=tilt,
-            zoom=z_val,
-            set_zoom=set_zoom,
-            wait_arrival=True,
-            tolerance=max(tol, 0.3),
-            timeout=remaining,
+    zoom_changed = set_zoom
+    if set_zoom:
+        try:
+            prev_pos = control.get_current_position()
+            if prev_pos is not None:
+                zoom_changed = zoom_has_changed(float(prev_pos["zoom"]), z_val, zcfg)
+        except Exception:
+            # Missing pre-move feedback must never enable the unchanged-zoom shortcut.
+            zoom_changed = True
+
+    def send_move():
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return False
+        return control.ptz_control(
+            mode="angle", pan=pan, tilt=tilt, zoom=z_val, set_zoom=set_zoom,
+            wait_arrival=True, tolerance=tol, timeout=remaining,
         )
+
+    ok = send_move()
+    if not ok and clock() < deadline:
+        tol = max(tol, 0.3)
+        ok = send_move()
     if not ok:
         raise RuntimeError("PTZ move did not reach the requested position")
-    if settle_sec > 0:
-        time.sleep(min(settle_sec, max(0.0, deadline - time.monotonic())))
+
+    # PTZ_Control.wait_arrival confirms angles only. Lens travel and the
+    # subsequent SEMIAUTOMATIC focus sweep share the original move deadline.
+    zoom_wait = 0.0
+    if zoom_changed:
+        _, zoom_wait = wait_for_zoom_arrival(
+            control.get_current_position, z_val, target_pan=pan, target_tilt=tilt,
+            angle_tol=tol, deadline=deadline, retry_cmd=send_move, cfg=zcfg,
+            clock=clock, sleep=time.sleep,
+        )
+    if zoom_changed and wait_focus:
+        focus = wait_for_focus_settle(grab_frame, deadline=deadline, cfg=zcfg, clock=clock, sleep=time.sleep)
+    else:
+        reason = "off" if zoom_changed else "skipped_no_zoom_change"
+        focus = FocusSettleResult(None, 0.0, reason, 0, None)
+        if not zoom_changed and zoom_settle_cfg is not None:
+            settle_sec = zcfg.no_zoom_settle_sec
+        delay = min(settle_sec, deadline - clock())
+        if delay > 0:
+            time.sleep(delay)
+
     pos = control.get_current_position()
     if pos is None:
         raise RuntimeError("Cannot verify PTZ position after move")
-    if set_zoom and abs(float(pos["zoom"]) - z_val) > 0.15:
+    if set_zoom and not zoom_in_tolerance(float(pos["zoom"]), z_val, zcfg.zoom_tolerance):
         raise RuntimeError("PTZ zoom feedback differs from requested zoom")
+    if settle_result_out is not None:
+        settle_result_out.update(
+            settled_frame=focus.frame, zoom_wait_sec=zoom_wait, focus_wait_sec=focus.elapsed_sec,
+            focus_reason=focus.reason, focus_frames_checked=focus.frames_checked,
+        )
     return pos
 
 
@@ -316,25 +357,51 @@ class LiveInspectionHook:
         self.localizer = localizer
         self.clock = clock or time.monotonic
         self.record = None
+        self._settled_frame = None
 
     def remaining(self):
         return self.budget - (self.clock() - self.started)
 
     def _move(self, control, pan, tilt, zoom, **kwargs):
+        self._settled_frame = None
         kwargs.setdefault("timeout", max(0.1, min(self.move_timeout_cap, self.remaining())))
-        return self.move(control, pan, tilt, zoom, **kwargs)
+        if self.move is not _move_ptz_precise:
+            return self.move(control, pan, tilt, zoom, **kwargs)
+
+        result = {}
+        pos = self.move(
+            control, pan, tilt, zoom, zoom_settle_cfg=self.zoom_settle_cfg, wait_focus=True,
+            grab_frame=self._snapshot if self.snapshot_url else None, settle_result_out=result, **kwargs,
+        )
+        self._settled_frame = result["settled_frame"]
+        if zoom is not None:
+            self._zoom_wait_sec += result["zoom_wait_sec"]
+            self._focus_wait_sec += result["focus_wait_sec"]
+            self._focus_frames_checked += result["focus_frames_checked"]
+            # Later angle-only corrections must not obscure the last optical result.
+            if self._focus_reason is None or result["focus_reason"] != "skipped_no_zoom_change":
+                self._focus_reason = result["focus_reason"]
+        return pos
+
+    def _snapshot(self, timeout_sec):
+        return self.grab_http_snapshot(
+            self.snapshot_url, username=self.snapshot_username, password=self.snapshot_password,
+            timeout_sec=min(timeout_sec, self.http_snapshot_timeout_sec),
+        )
 
     def _grab(self, control, *, required=False):
+        if self._settled_frame is not None:
+            frame, self._settled_frame = self._settled_frame, None
+            self.image_source_used = "http_snapshot"
+            return frame
+
         def timeout(limit):
             return limit if required else max(0.1, min(limit, self.remaining()))
 
         failed_source = None
         if self.snapshot_url:
             try:
-                frame = self.grab_http_snapshot(
-                    self.snapshot_url, username=self.snapshot_username, password=self.snapshot_password,
-                    timeout_sec=timeout(self.http_snapshot_timeout_sec),
-                )
+                frame = self._snapshot(timeout(self.http_snapshot_timeout_sec))
             except Exception as exc:
                 if self.image_source != "auto":
                     raise
@@ -368,6 +435,10 @@ class LiveInspectionHook:
         return self.remaining() > self.min_servo_budget + cost
 
     def handle(self, ops, input_data):
+        self._settled_frame = None
+        self._zoom_wait_sec = self._focus_wait_sec = 0.0
+        self._focus_frames_checked = 0
+        self._focus_reason = None
         if not self.hook_path.is_file():
             return None
         self.cfg = cfg = json.loads(self.hook_path.read_text(encoding="utf-8"))
@@ -383,6 +454,7 @@ class LiveInspectionHook:
             return None
 
         self.started = self.clock()
+        self.zoom_settle_cfg = ZoomSettleConfig.from_dict(cfg)
         self.budget = float(cfg.get("max_hook_budget_sec", 12.0))
         self.min_servo_budget = float(cfg.get("min_servo_budget_sec", 6.0))
         self.move_timeout_cap = float(cfg.get("move_timeout_cap_sec", 12.0))
@@ -469,6 +541,11 @@ class LiveInspectionHook:
                       pan, tilt, zoom, set_zoom, servo_min, save, save_before, out, record)
         if self.image_source_used is not None:
             record["image_source_used"] = self.image_source_used
+        if self._focus_reason is not None:
+            record.update(
+                zoom_wait_sec=round(self._zoom_wait_sec, 3), focus_wait_sec=round(self._focus_wait_sec, 3),
+                focus_reason=self._focus_reason, focus_frames_checked=self._focus_frames_checked,
+            )
         record["elapsed_sec"] = round(self.clock() - self.started, 2)
         record["budget_exceeded"] = self.remaining() < 0
         self.record = record
@@ -501,7 +578,7 @@ class LiveInspectionHook:
         refs = []
         for stage in stages:
             z = float(stage["zoom_cmd"])
-            if abs(float(stage.get("zoom", z)) - z) > 0.15:
+            if not zoom_in_tolerance(float(stage.get("zoom", z)), z, self.zoom_settle_cfg.zoom_tolerance):
                 raise ValueError("Re-teach reference: recorded zoom differs from command")
             ref_path = spec_dir / stage["image_file"]
             img = cv2.imread(str(ref_path)) if ref_path.is_file() else None
@@ -573,6 +650,7 @@ class LiveInspectionHook:
                     break
                 if self.cfg.get("driver_mode", "point_to_image") == "point_to_image":
                     h, w = last_img.shape[:2]
+                    self._settled_frame = None
                     final_pos = self.p2i(control, m.target_u, m.target_v, w, h,
                                          settle_sec=min(0.9, max(0.0, self.remaining())),
                                          timeout_sec=max(0.1, min(5.0, self.remaining())))
@@ -598,7 +676,7 @@ class LiveInspectionHook:
                 revert()
 
         final_zoom = zoom if set_zoom else float(stages[-1]["zoom_cmd"])
-        if abs(float(final_pos["zoom"]) - final_zoom) > 0.15:
+        if not zoom_in_tolerance(float(final_pos["zoom"]), final_zoom, self.zoom_settle_cfg.zoom_tolerance):
             final_pos = self._move(control, cur_p, cur_t, final_zoom, timeout=self.move_timeout_cap)
             last_img = self._grab(control, required=True)
             last_match = self.loc.locate_target(refs[-1], last_img, tuple(stages[-1]["ref_point_px"]))

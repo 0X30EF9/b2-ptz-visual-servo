@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import base64
 import time
-from dataclasses import dataclass
-from typing import Optional, Tuple
+from dataclasses import dataclass, replace
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
@@ -25,6 +25,13 @@ from hikmicro_interfaces.srv import (
 from rclpy.signals import SignalHandlerOptions
 
 from .geometry import pan_diff_deg, wrap_deg_360
+from .zoom_settle import (
+    ZoomSettleConfig,
+    wait_for_focus_settle,
+    wait_for_zoom_arrival,
+    zoom_has_changed,
+    zoom_in_tolerance,
+)
 
 
 @dataclass(frozen=True)
@@ -64,17 +71,20 @@ class PtzRosClient:
 
     def _call(self, client, req, timeout: Optional[float] = None):
         t = self.service_timeout if timeout is None else float(timeout)
+        deadline = time.perf_counter() + t
         if not client.wait_for_service(timeout_sec=min(5.0, t)):
             raise RuntimeError(f"ROS2 service {client.srv_name} unavailable")
+        if time.perf_counter() >= deadline:
+            raise TimeoutError(f"ROS2 service {client.srv_name} timed out after {t:.1f}s")
         fut = client.call_async(req)
-        rclpy.spin_until_future_complete(self._node, fut, timeout_sec=t)
+        rclpy.spin_until_future_complete(self._node, fut, timeout_sec=max(0.0, deadline - time.perf_counter()))
         res = fut.result()
         if res is None:
             raise RuntimeError(f"ROS2 service {client.srv_name} timed out after {t:.1f}s")
         return res
 
-    def get_position(self) -> PtzState:
-        res = self._call(self._cli_get, GetPtzPosition.Request())
+    def get_position(self, *, timeout_sec: Optional[float] = None) -> PtzState:
+        res = self._call(self._cli_get, GetPtzPosition.Request(), timeout=timeout_sec)
         if not res.success:
             raise RuntimeError(f"GetPtzPosition failed: {res.message}")
         return PtzState(pan=float(res.pan), tilt=float(res.tilt), zoom=float(res.zoom))
@@ -88,57 +98,110 @@ class PtzRosClient:
         tolerance_deg: Optional[float] = None,
         settle_sec: Optional[float] = None,
         retry_once: bool = True,
+        focus_grab_frame: Optional[Callable[[float], np.ndarray]] = None,
+        zoom_settle_cfg: Optional[ZoomSettleConfig] = None,
     ) -> PtzState:
+        """Confirm lens travel before settling. Explicit settle_sec overrides autofocus.
+
+        Supply a fast focus_grab_frame(timeout_sec) or zoom_settle_cfg to opt
+        into focus settling. Existing callers keep their configured delays.
+        """
         target_pan = wrap_deg_360(pan)
         target_tilt = max(-90.0, min(90.0, float(tilt)))
         tol = self.default_tol if tolerance_deg is None else float(tolerance_deg)
 
+        zcfg = zoom_settle_cfg or ZoomSettleConfig()
+        # Windows monotonic() can have coarser resolution than a short move's
+        # entire timeout. Use the same high-resolution clock for both waits.
+        clock = time.perf_counter
         cur_before = self.get_position()
         target_zoom = None if zoom is None else max(1.0, min(25.0, float(zoom)))
-        zoom_changed = target_zoom is not None and abs(target_zoom - cur_before.zoom) > 0.12
+        zoom_changed = target_zoom is not None and zoom_has_changed(cur_before.zoom, target_zoom, zcfg)
 
         def at_target(state: PtzState) -> bool:
             return (
                 abs(pan_diff_deg(state.pan, target_pan)) <= tol
                 and abs(state.tilt - target_tilt) <= tol
-                and (target_zoom is None or abs(state.zoom - target_zoom) <= 0.15)
+                and (target_zoom is None or zoom_in_tolerance(state.zoom, target_zoom, zcfg.zoom_tolerance))
             )
 
-        def _send_and_wait() -> Tuple[bool, PtzState]:
+        # A stall retry and a timeout retry share the same one-command allowance.
+        commands_left = 2 if retry_once else 1
+
+        def send_move(timeout=None) -> None:
+            nonlocal commands_left
+            commands_left -= 1
             req = MoveToPtzPosition.Request()
             req.pan = target_pan
             req.tilt = target_tilt
-            if target_zoom is not None:
-                req.zoom = target_zoom
-                req.set_zoom = True
-            else:
-                req.zoom = 1.0
-                req.set_zoom = False
-            res = self._call(self._cli_move, req)
+            req.set_zoom = target_zoom is not None
+            req.zoom = target_zoom if target_zoom is not None else 1.0
+            res = self._call(self._cli_move, req, timeout=timeout)
             if not res.success:
                 raise RuntimeError(f"MoveToPtzPosition failed: {res.message}")
 
-            deadline = time.monotonic() + self.move_timeout
-            last_state = cur_before
-            while time.monotonic() < deadline:
-                last_state = self.get_position()
-                if at_target(last_state):
-                    return True, last_state
-                time.sleep(max(0.0, min(0.2, deadline - time.monotonic())))
-            return False, last_state
+        def wait_for_arrival(deadline: float) -> PtzState:
+            def service_budget():
+                return max(0.0, min(self.service_timeout, deadline - clock()))
 
-        arrived, state = _send_and_wait()
-        if not arrived and retry_once:
-            arrived, state = _send_and_wait()
-        if not arrived:
+            def read_position():
+                return self.get_position(timeout_sec=service_budget())
+
+            if zoom_changed:
+                # Leave room for all confirmations even with short move timeouts.
+                poll = self.move_timeout / zcfg.zoom_stable_polls
+                arrival_cfg = zcfg
+                if 0 < poll < zcfg.zoom_poll_interval_sec:
+                    arrival_cfg = replace(zcfg, zoom_poll_interval_sec=poll)
+                retry = (lambda: send_move(service_budget())) if commands_left else None
+                pos, _ = wait_for_zoom_arrival(
+                    read_position, target_zoom, target_pan=target_pan, target_tilt=target_tilt,
+                    angle_tol=tol, deadline=deadline, retry_cmd=retry,
+                    cfg=arrival_cfg, clock=clock, sleep=time.sleep,
+                )
+                return PtzState(**pos)
+
+            last_state = cur_before
+            while clock() < deadline:
+                last_state = read_position()
+                if at_target(last_state):
+                    return last_state
+                time.sleep(max(0.0, min(0.2, deadline - clock())))
             raise TimeoutError(
                 f"PTZ move timed out before reaching pan={target_pan:g}, tilt={target_tilt:g}, "
-                f"zoom={target_zoom}; last feedback {state}"
+                f"zoom={target_zoom}; last feedback {last_state}"
             )
 
-        wait_s = settle_sec if settle_sec is not None else (self.settle_zoom if zoom_changed else self.settle_move)
-        if wait_s > 0:
-            time.sleep(wait_s)
+        while True:
+            send_move()
+            deadline = clock() + self.move_timeout
+            try:
+                state = wait_for_arrival(deadline)
+                break
+            except TimeoutError:
+                if not commands_left:
+                    raise
+
+        use_focus = focus_grab_frame is not None or zoom_settle_cfg is not None
+        if zoom_changed and settle_sec is None and use_focus:
+            wait_for_focus_settle(
+                focus_grab_frame, cfg=zcfg, deadline=deadline, clock=clock, sleep=time.sleep,
+            )
+        else:
+            if settle_sec is not None:
+                wait_s = settle_sec
+            elif zoom_changed:
+                wait_s = self.settle_zoom
+            elif use_focus:
+                wait_s = zcfg.no_zoom_settle_sec
+            else:
+                wait_s = self.settle_move
+            wait_s = min(wait_s, deadline - clock())
+            if wait_s > 0:
+                time.sleep(wait_s)
+            elif zoom_changed:
+                # The final confirmation already verified all axes.
+                return state
         state = self.get_position()
         if not at_target(state):
             raise RuntimeError(f"PTZ outside requested tolerance after settling: {state}")

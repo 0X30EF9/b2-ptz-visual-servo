@@ -36,6 +36,18 @@ if handled is None:
   - `"rtsp"` 优先读取 `PTZ_VS_RTSP_URL`，其次读取 `rtsp_url`。OpenCV 通过 FFmpeg 连抓 `rtsp_drain_frames` 帧（默认 4），只解码最后一帧。请勿提交任何通道的凭据。
   - `image_source_used` 记录最后一帧的来源（`http_snapshot`、`rtsp` 或 `ros_service`）。发生回退时记录首个失败通道和最终来源，取值为 `http_snapshot_fallback_rtsp`、`http_snapshot_fallback_ros_service` 或 `rtsp_fallback_ros_service`。
 
+### 变焦到位与自动对焦
+
+海康 `PTZ_Control` 的 `wait_arrival=True` 只检查水平和俯仰角。巡检 hook 在倍率变化超过 0.12× 时，每 0.12 秒读取一次实际位置，连续两次角度和倍率均到位（倍率误差 ≤ 0.15×）才开始等待对焦。倍率停滞 1.5 秒且剩余时间超过 0.5 秒时最多补发一次指令。到位与对焦共用单次移动预算，结束后复核倍率。倍率未变时跳过这两项等待，仅保留 0.35 秒云台稳定时间。
+
+- 默认 `focus_settle_mode="adaptive"`。在 `http_snapshot` 或配置了快照地址的 `auto` 模式下，用画面中央 60% 的 Tenengrad 清晰度和灰度帧差判断合焦。检测到对焦动作时，只统计前 0.7 秒触发暂停结束后的稳定帧对，要求连续两次稳定且清晰度至少为峰值的 25%，以容忍扫描时的短暂尖峰。未检测到扫描时，等待至少 1.2 秒且画面有纹理、连续稳定即可结束。首轮匹配直接复用最后一帧，下一次移动前清空缓存。
+- 默认图源 `ros_service` 和单独的 RTSP 均不循环抓图。缺少 HTTP 通道或选择 `"fixed"` 时固定等待 1.8 秒，快照异常也在剩余预算内退回固定等待。`"off"` 只关闭对焦等待，仍检查变焦到位。自适应等待上限为 2.8 秒，`timeout_cap` 返回最后可用帧，纯色画面也按此处理，不能据此认定已合焦。
+- 参数可放在配置顶层或 `zoom_settle` 对象内，顶层优先。独立调用 `PtzRosClient.move_to_position()` 时，传入快速回调 `focus_grab_frame(timeout_sec)` 可启用自适应对焦，`zoom_settle_cfg` 可覆盖默认参数，显式 `settle_sec` 优先。
+
+### 运行记录与离线测试
+
+`summary.jsonl` 记录累计变焦等待时间 `zoom_wait_sec`、对焦等待时间 `focus_wait_sec`、采样帧数 `focus_frames_checked` 和最近一次对焦结果 `focus_reason`。
+
 hook 在 `captures/live_runs/` 保存轮转日志、`summary.jsonl`、可选图片和元数据；模板及索引分别在 `captures/live_specs/`、`captures/live_point_registry.json`。显式 `outcome` 为 `aligned`、`out_of_tolerance`、`target_not_found`、`guardrail_reverted`、`regression_reverted`、`slam_ff_only` 或 `slam_ff_autolearn`。回退标记说明执行过保护动作，实际最终匹配见 `final_match_ok` / `after_err_px`。
 
 离线测试可向 `handle_move_to_angle(..., **dependencies)` 或 `LiveInspectionHook` 注入 `slam_client`、`grab_visible`、`grab_http_snapshot`、`grab_rtsp`、`call_point_to_image`、`move_ptz`、`hook_config_path`、`cam_config_path`、`project_root`，以及 `localizer` / 单调时钟 `clock`。硬件回调签名与模块内对应 helper 相同。硬件失败抛出异常，由调度端记录，避免已经部分执行的动作被盲目重试。

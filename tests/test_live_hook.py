@@ -19,6 +19,7 @@ from ptz_visual_servo import live_inspection_hook as live
 from ptz_visual_servo.geometry import GimbalExtrinsics, NavTargetPose, compensate_ptz_attitude, wrap_deg_360
 from ptz_visual_servo.registry import MatchTolerances, PointFingerprint, PointFingerprintRegistry, RegistryEntry
 from ptz_visual_servo.vision import MatchResult
+from ptz_visual_servo.zoom_settle import ZoomSettleConfig
 
 
 def matched(error):
@@ -324,6 +325,116 @@ class TestLiveInspectionHook(unittest.TestCase):
         self.assertEqual(record["outcome"], "aligned")
         self.assertEqual(record["image_source_used"], "http_snapshot")
         self.assertNotIn(url, json.dumps(record))
+
+    def use_precise_move(self, **config):
+        """Exercise the real move helper with instantaneous angle and zoom feedback."""
+        self.write_config(zoom_poll_interval_sec=0.01, focus_poll_interval_sec=0.01,
+                          focus_min_wait_sec=0, focus_fixed_fallback_sec=0.001, **config)
+
+        def advance(seconds):
+            self.now += seconds
+
+        timer = patch.object(live, "time", wraps=live.time)
+        clock = timer.start()
+        self.addCleanup(timer.stop)
+        clock.perf_counter.side_effect = lambda: self.now
+        clock.sleep.side_effect = advance
+        control = self.ops.control = Mock()
+        control.get_current_position.side_effect = self.pos.copy
+
+        def send(**cmd):
+            self.move(control, cmd["pan"], cmd["tilt"], cmd["zoom"] if cmd["set_zoom"] else None)
+            return True
+
+        control.ptz_control.side_effect = send
+
+    def test_http_focus_frame_reused_once_then_fresh_verification_after_point_to_image(self):
+        self.known()
+        self.matches(260, 20)
+        self.use_precise_move(image_source="http_snapshot", snapshot_url="http://camera.invalid/picture",
+                              max_hook_budget_sec=2, move_timeout_cap_sec=1.5)
+        # One jump in sharpness and two stable comparisons, then a new view after correction.
+        settled, corrected = self.frame.copy(), self.frame.copy()
+        snapshot = Mock(side_effect=[self.frame // 4, self.frame, self.frame, settled, corrected])
+        record = self.invoke(move_ptz=None, grab_http_snapshot=snapshot)
+        self.assertEqual(record["focus_reason"], "af_converged")
+        self.assertGreater(record["zoom_wait_sec"], 0)
+        self.assertGreater(record["focus_wait_sec"], 0)
+        self.assertEqual(record["image_source_used"], "http_snapshot")
+        self.assertEqual(self.grabs, 0)
+        self.assertEqual(snapshot.call_count, 5)
+        self.assertTrue(all(0 < call.kwargs["timeout_sec"] <= 1.5 for call in snapshot.call_args_list[:4]))
+        self.assertEqual(self.p2i_calls, 1)
+        first, second = self.localizer.locate_target.call_args_list
+        self.assertIs(first.args[1], settled)
+        self.assertIs(second.args[1], corrected)
+
+    def test_focus_metrics_accumulate_across_stages_and_reset_on_next_handle(self):
+        self.known((2, 5.5))
+        self.use_precise_move(image_source="auto", snapshot_url="http://camera.invalid/picture",
+                              focus_no_sweep_exit_sec=0)
+        snapshot = Mock(return_value=self.frame)
+        hook = self.hook(move_ptz=None, grab_http_snapshot=snapshot)
+        self.assertTrue(hook.handle(self.ops, self.command))
+        self.assertEqual(hook.record["focus_reason"], "stable_no_sweep")
+        self.assertEqual(hook.record["focus_frames_checked"], 6)
+        self.assertAlmostEqual(hook.record["zoom_wait_sec"], 0.02)
+        self.assertAlmostEqual(hook.record["focus_wait_sec"], 0.04)
+        self.assertEqual(snapshot.call_count, 6)
+
+        # Skip the optional low stage so the lens stays at the same zoom.
+        self.write_config(max_hook_budget_sec=5)
+        self.assertTrue(hook.handle(self.ops, self.command))
+        self.assertEqual(hook.record["focus_reason"], "skipped_no_zoom_change")
+        for field in ("focus_frames_checked", "zoom_wait_sec", "focus_wait_sec"):
+            self.assertEqual(hook.record[field], 0)
+        self.assertEqual(snapshot.call_count, 7)
+
+    def test_snapshot_uses_only_budget_left_after_angles_and_zoom(self):
+        self.use_precise_move(image_source="http_snapshot", snapshot_url="http://camera.invalid/picture",
+                              max_hook_budget_sec=0.5)
+        self.move_cost = 0.45
+
+        def snapshot(url, *, timeout_sec, **kwargs):
+            self.now += timeout_sec
+            return self.frame
+
+        grab = Mock(side_effect=snapshot)
+        record = self.invoke(move_ptz=None, grab_http_snapshot=grab)
+        grab.assert_called_once()
+        self.assertAlmostEqual(grab.call_args.kwargs["timeout_sec"], 0.04)
+        self.assertEqual(record["focus_reason"], "timeout_cap")
+        self.assertEqual(record["focus_frames_checked"], 1)
+        self.assertAlmostEqual(self.now, 0.5)
+
+    def test_ros_focus_uses_fixed_wait_then_grabs_only_one_final_image(self):
+        self.use_precise_move(image_source="ros_service", snapshot_url="http://camera.invalid/picture")
+        snapshot = Mock()
+        record = self.invoke(move_ptz=None, grab_http_snapshot=snapshot)
+        self.assertEqual(record["focus_reason"], "fixed_wait")
+        self.assertEqual(record["image_source_used"], "ros_service")
+        self.assertEqual(self.grabs, 1)
+        snapshot.assert_not_called()
+
+    def test_auto_http_focus_failure_only_falls_back_to_ros_for_final_image(self):
+        self.use_precise_move(image_source="auto", snapshot_url="http://camera.invalid/picture")
+        snapshot = Mock(side_effect=TimeoutError)
+        with self.assertLogs(live._logger, "WARNING"):
+            record = self.invoke(move_ptz=None, grab_http_snapshot=snapshot)
+        self.assertEqual(record["focus_reason"], "grab_error_fallback")
+        self.assertEqual(record["image_source_used"], "http_snapshot_fallback_ros_service")
+        self.assertEqual(snapshot.call_count, 2)
+        self.assertEqual(self.grabs, 1)
+
+    def test_custom_move_needs_only_existing_keywords_and_invalidates_pending_frame(self):
+        def legacy_move(control, pan, tilt, zoom, *, timeout):
+            return self.move(control, pan, tilt, zoom, timeout=timeout)
+
+        hook = self.hook(move_ptz=legacy_move)
+        self.assertTrue(hook.handle(self.ops, self.command))
+        hook._settled_frame = self.frame
+        hook._move(self.ops.control, 3, 4, None)
+        self.assertIsNone(hook._settled_frame)
 
     def test_auto_retries_snapshot_for_required_verification_via_wrapper(self):
         self.known()
@@ -667,6 +778,16 @@ class TestLiveInspectionHook(unittest.TestCase):
             self.invoke()
         self.assertEqual(self.moves, [])
 
+    def test_stage_validation_accepts_same_zoom_tolerance_as_arrival(self):
+        path = self.known() / "target_spec.json"
+        spec = json.loads(path.read_text())
+        for tolerance in (0.15, 0.2):
+            with self.subTest(tolerance=tolerance):
+                self.write_config(zoom_tolerance=tolerance)
+                spec["stages"][0]["zoom"] = self.command["zoom"] + tolerance
+                path.write_text(json.dumps(spec))
+                self.assertEqual(self.invoke()["outcome"], "aligned")
+
     def test_template_encoder_failure_never_registers_partial_spec(self):
         self.write_config(auto_learn=True, max_hook_budget_sec=30)
         real_write = cv2.imwrite
@@ -862,6 +983,74 @@ class TestLiveHardwareBoundaries(unittest.TestCase):
         control.get_current_position.return_value = {"zoom": 4}
         with self.assertRaisesRegex(RuntimeError, "zoom"):
             live._move_ptz_precise(control, 1, 0, 5.5, settle_sec=0)
+
+    def test_precise_move_waits_for_ramping_zoom_before_focus(self):
+        control = Mock()
+        control.ptz_control.return_value = True  # Angles arrived, zoom still moving.
+        control.get_current_position.side_effect = [
+            dict(pan=1, tilt=2, zoom=z) for z in (1, 1.5, 3, 5.3, 6, 6, 6)
+        ]
+        frame = np.random.default_rng(5).integers(0, 256, (32, 32, 3), dtype=np.uint8)
+        reads_at_grab = []
+
+        def grab(timeout_sec):
+            reads_at_grab.append(control.get_current_position.call_count)
+            return frame
+
+        cfg = ZoomSettleConfig(zoom_poll_interval_sec=0.001, focus_poll_interval_sec=0.001,
+                               focus_min_wait_sec=0, focus_no_sweep_exit_sec=0)
+        metrics = {}
+        pos = live._move_ptz_precise(control, 1, 2, 6, zoom_settle_cfg=cfg, wait_focus=True,
+                                     grab_frame=grab, settle_result_out=metrics)
+        self.assertEqual(pos["zoom"], 6)
+        control.ptz_control.assert_called_once()
+        self.assertEqual(control.get_current_position.call_count, 7)
+        self.assertEqual(reads_at_grab, [6, 6, 6])
+        self.assertGreater(metrics["zoom_wait_sec"], 0)
+        self.assertEqual(metrics["focus_reason"], "stable_no_sweep")
+        self.assertEqual(metrics["focus_frames_checked"], 3)
+        self.assertIs(metrics["settled_frame"], frame)
+
+    def test_precise_move_after_missing_pre_read_rejects_post_settle_zoom_drift(self):
+        control = Mock()
+        control.ptz_control.return_value = True
+        arrived = dict(pan=1, tilt=2, zoom=6)
+        control.get_current_position.side_effect = [OSError(), arrived, arrived, dict(arrived, zoom=4)]
+        cfg = ZoomSettleConfig(zoom_poll_interval_sec=0.001, focus_settle_mode="off")
+        with self.assertRaisesRegex(RuntimeError, "zoom"):
+            live._move_ptz_precise(control, 1, 2, 6, zoom_settle_cfg=cfg, wait_focus=True)
+        control.ptz_control.assert_called_once()
+        self.assertEqual(control.get_current_position.call_count, 4)
+
+    def test_precise_move_reissues_stalled_zoom_once_with_remaining_budget(self):
+        control = Mock()
+        control.ptz_control.return_value = True
+        control.get_current_position.side_effect = lambda: {
+            "pan": 1, "tilt": 2, "zoom": 6 if control.ptz_control.call_count == 2 else 1,
+        }
+        cfg = ZoomSettleConfig(zoom_poll_interval_sec=0.001, zoom_stall_retry_sec=0.001)
+        pos = live._move_ptz_precise(control, 1, 2, 6, timeout=2, settle_sec=0, zoom_settle_cfg=cfg)
+        self.assertEqual(pos["zoom"], 6)
+        first, retry = control.ptz_control.call_args_list
+        self.assertEqual(retry.kwargs["zoom"], 6)
+        self.assertTrue(0 < retry.kwargs["timeout"] < first.kwargs["timeout"] <= 2)
+
+    def test_precise_move_unchanged_zoom_skips_polls_and_focus_at_threshold(self):
+        control, grab, metrics = Mock(), Mock(), {}
+        control.ptz_control.return_value = True
+        control.get_current_position.return_value = dict(pan=1, tilt=2, zoom=1)
+        cfg = ZoomSettleConfig(no_zoom_settle_sec=0)
+        with patch.object(live.time, "sleep") as sleep:
+            live._move_ptz_precise(control, 1, 2, 1.12, zoom_settle_cfg=cfg, wait_focus=True,
+                                   grab_frame=grab, settle_result_out=metrics)
+        sleep.assert_not_called()
+        grab.assert_not_called()
+        self.assertEqual(control.get_current_position.call_count, 2)  # Pre-read and final verification.
+        self.assertEqual(metrics["focus_reason"], "skipped_no_zoom_change")
+        self.assertEqual(metrics["zoom_wait_sec"], 0)
+        self.assertEqual(metrics["focus_wait_sec"], 0)
+        self.assertEqual(metrics["focus_frames_checked"], 0)
+        self.assertIsNone(metrics["settled_frame"])
 
     def test_ros_unavailable_timeout_and_success(self):
         node, rclpy, client = Mock(), Mock(), Mock()
