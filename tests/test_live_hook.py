@@ -423,7 +423,7 @@ class TestLiveInspectionHook(unittest.TestCase):
             record = self.invoke(move_ptz=None, grab_http_snapshot=snapshot)
         self.assertEqual(record["focus_reason"], "grab_error_fallback")
         self.assertEqual(record["image_source_used"], "http_snapshot_fallback_ros_service")
-        self.assertEqual(snapshot.call_count, 2)
+        self.assertEqual(snapshot.call_count, 3)  # Two focus attempts plus the final image.
         self.assertEqual(self.grabs, 1)
 
     def test_custom_move_needs_only_existing_keywords_and_invalidates_pending_frame(self):

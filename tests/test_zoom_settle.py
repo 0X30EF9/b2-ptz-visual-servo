@@ -37,10 +37,17 @@ class TestZoomArrival(unittest.TestCase):
         })
         self.assertEqual(cfg, ZoomSettleConfig(zoom_tolerance=0.2, focus_settle_mode="off"))
         self.assertEqual(cfg.focus_min_peak_ratio, 0.25)
+        self.assertEqual(cfg.focus_poll_interval_sec, 0.15)
+        self.assertEqual(cfg.focus_max_grab_errors, 2)
         for key, value in (("focus_settle_mode", "unknown"), ("focus_max_wait_sec", float("inf")),
                            ("zoom_stable_polls", 0), ("focus_stable_frames", 0.5)):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 ZoomSettleConfig.from_dict({key: value})
+
+    def test_focus_max_grab_errors_requires_a_positive_integer(self):
+        for value in (0, -1, 1.5, "2", None, True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "focus_max_grab_errors"):
+                ZoomSettleConfig.from_dict({"focus_max_grab_errors": value})
 
     def test_zoom_change_threshold_is_inclusive_in_both_directions(self):
         cfg = ZoomSettleConfig()
@@ -184,42 +191,90 @@ class TestFocusSettle(unittest.TestCase):
         self.assertEqual(result.sharpness, 0)
         self.assertIs(result.frame, frame)
 
+    def test_transient_grab_error_restarts_stability_before_convergence(self):
+        clock = Clock()
+        frame = np.zeros((20, 20), dtype=np.uint8)
+        settled = frame.copy()
+        # One stable comparison before the timeout must not count toward the next two.
+        grab = Mock(side_effect=[frame, frame, frame, TimeoutError(), frame, settled])
+        energies = iter([100, 200, 200, 200, 200])
+        result = wait_for_focus_settle(
+            grab, cfg=ZoomSettleConfig(focus_min_wait_sec=0), clock=clock, sleep=clock.sleep,
+            sharpness_fn=lambda img: (next(energies), img),
+        )
+        self.assertEqual(result.reason, "af_converged")
+        self.assertIs(result.frame, settled)
+        self.assertEqual(result.frames_checked, 5)
+        self.assertAlmostEqual(result.elapsed_sec, 0.75)
+
+    def test_successful_grab_resets_consecutive_error_count(self):
+        clock = Clock()
+        frame = np.zeros((20, 20), dtype=np.uint8)
+        grab = Mock(side_effect=[TimeoutError(), frame, TimeoutError(), frame, frame])
+        result = wait_for_focus_settle(
+            grab, cfg=ZoomSettleConfig(focus_no_sweep_exit_sec=0), clock=clock, sleep=clock.sleep,
+            sharpness_fn=lambda img: (2000.0, img),
+        )
+        self.assertEqual(result.reason, "stable_no_sweep")
+        self.assertEqual(result.frames_checked, 3)
+        self.assertAlmostEqual(result.elapsed_sec, 0.6)
+
+    def test_consecutive_grab_errors_fall_back_at_configured_limit(self):
+        for limit in (1, 3):
+            with self.subTest(limit=limit):
+                clock = Clock()
+                grab = Mock(side_effect=TimeoutError())
+                cfg = ZoomSettleConfig(focus_max_grab_errors=limit)
+                result = wait_for_focus_settle(grab, cfg=cfg, clock=clock, sleep=clock.sleep)
+                self.assertEqual(grab.call_count, limit)
+                self.assertEqual(result.reason, "grab_error_fallback")
+                self.assertEqual(result.frames_checked, 0)
+                self.assertAlmostEqual(result.elapsed_sec, (limit - 1) * 0.15 + 1.8)
+
     def test_grab_error_fallback_respects_remaining_time(self):
         clock = Clock(7)
         grab = Mock(side_effect=TimeoutError("snapshot failed"))
         result = wait_for_focus_settle(grab, deadline=7.25, clock=clock, sleep=clock.sleep)
-        grab.assert_called_once_with(0.25)
+        np.testing.assert_allclose([call.args[0] for call in grab.call_args_list], [0.25, 0.10])
         self.assertEqual(result.reason, "grab_error_fallback")
         self.assertIsNone(result.frame)
         self.assertAlmostEqual(result.elapsed_sec, 0.25)
+
+    def test_transient_grab_error_retry_sleep_stops_at_deadline(self):
+        clock = Clock()
+        grab = Mock(side_effect=TimeoutError())
+        result = wait_for_focus_settle(grab, deadline=0.1, clock=clock, sleep=clock.sleep)
+        grab.assert_called_once_with(0.1)
+        self.assertEqual(result.reason, "timeout_cap")
+        self.assertAlmostEqual(result.elapsed_sec, 0.1)
 
     def test_deadline_bounds_every_adaptive_grab_and_sleep(self):
         clock = Clock()
         frames = [np.full((20, 20, 3), i, dtype=np.uint8) for i in range(3)]
         grab = Mock(side_effect=frames)
-        result = wait_for_focus_settle(grab, deadline=0.12, clock=clock, sleep=clock.sleep)
+        result = wait_for_focus_settle(grab, deadline=0.35, clock=clock, sleep=clock.sleep)
         self.assertEqual(result.reason, "timeout_cap")
         self.assertEqual(result.frames_checked, 3)
         self.assertIs(result.frame, frames[-1])
-        self.assertAlmostEqual(clock(), 0.12)
-        np.testing.assert_allclose([call.args[0] for call in grab.call_args_list], [0.12, 0.07, 0.02])
+        self.assertAlmostEqual(clock(), 0.35)
+        np.testing.assert_allclose([call.args[0] for call in grab.call_args_list], [0.35, 0.20, 0.05])
 
     def test_sample_completing_at_deadline_cannot_claim_focus_lock(self):
         clock = Clock()
         frame = np.zeros((20, 20), dtype=np.uint8)
 
         def grab(timeout_sec):
-            if clock() >= 0.1:
+            if clock() >= 0.3:
                 clock.sleep(timeout_sec)
             return frame
 
         result = wait_for_focus_settle(
-            grab, deadline=0.125, cfg=ZoomSettleConfig(focus_no_sweep_exit_sec=0),
+            grab, deadline=0.35, cfg=ZoomSettleConfig(focus_no_sweep_exit_sec=0),
             sharpness_fn=lambda img: (2000.0, img), clock=clock, sleep=clock.sleep,
         )
         self.assertEqual(result.reason, "timeout_cap")
         self.assertEqual(result.frames_checked, 3)
-        self.assertAlmostEqual(result.elapsed_sec, 0.125)
+        self.assertAlmostEqual(result.elapsed_sec, 0.35)
         self.assertIs(result.frame, frame)
 
     def test_fixed_unavailable_and_off_skip_frame_polling(self):

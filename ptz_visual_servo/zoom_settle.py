@@ -26,13 +26,14 @@ class ZoomSettleConfig:
     focus_min_wait_sec: float = 0.7
     focus_no_sweep_exit_sec: float = 1.2
     focus_max_wait_sec: float = 2.8
-    focus_poll_interval_sec: float = 0.05
+    focus_poll_interval_sec: float = 0.15
     focus_stable_frames: int = 2
     focus_sharpness_rel_tol: float = 0.08
     focus_activity_rel_threshold: float = 0.15
     focus_activity_diff_threshold: float = 3.5
     focus_frame_diff_max: float = 4.0
     focus_min_peak_ratio: float = 0.25
+    focus_max_grab_errors: int = 2
 
     def __post_init__(self) -> None:
         if self.focus_settle_mode not in ("adaptive", "fixed", "off"):
@@ -41,11 +42,11 @@ class ZoomSettleConfig:
             if field.name == "focus_settle_mode":
                 continue
             value = getattr(self, field.name)
-            if not math.isfinite(value) or value < 0:
+            if field.name in ("zoom_stable_polls", "focus_stable_frames", "focus_max_grab_errors"):
+                if type(value) is not int or value < 1:
+                    raise ValueError(f"{field.name} must be a positive integer")
+            elif not math.isfinite(value) or value < 0:
                 raise ValueError(f"{field.name} must be finite and non-negative")
-        for count in (self.zoom_stable_polls, self.focus_stable_frames):
-            if not isinstance(count, int) or count < 1:
-                raise ValueError("zoom_stable_polls and focus_stable_frames must be positive integers")
 
     @classmethod
     def from_dict(cls, cfg: dict) -> "ZoomSettleConfig":
@@ -162,12 +163,19 @@ def wait_for_focus_settle(
     prev_elapsed = peak_ten = 0.0
     seen_af_activity = False
     stable_count = 0
+    consecutive_grab_errors = 0
     while (remaining := max_end - clock()) > 0:
         try:
             frame = grab_frame(remaining)
         except Exception:
-            return fixed_wait("grab_error_fallback", max_end)
+            consecutive_grab_errors += 1
+            stable_count = 0
+            if consecutive_grab_errors >= cfg.focus_max_grab_errors:
+                return fixed_wait("grab_error_fallback", max_end)
+            sleep(min(cfg.focus_poll_interval_sec, max(0.0, max_end - clock())))
+            continue
 
+        consecutive_grab_errors = 0
         ten, gray = measure(frame)
         frames_checked += 1
         peak_ten = max(ten, peak_ten)

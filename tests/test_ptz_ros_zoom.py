@@ -50,8 +50,10 @@ class TestPtzRosZoom(unittest.TestCase):
         self.assertGreaterEqual(len(grabs), 3)
         self.assertAlmostEqual(grabs[0][0], 4 * 0.12)
         self.assertAlmostEqual(grabs[0][1], 3.0 - 4 * 0.12)
-        self.assertGreaterEqual(self.now, 4 * 0.12 + 1.2)
-        self.assertLess(self.now, 4 * 0.12 + 1.3)
+        cfg = ZoomSettleConfig()
+        earliest_exit = grabs[0][0] + cfg.focus_no_sweep_exit_sec
+        self.assertGreaterEqual(self.now, earliest_exit)
+        self.assertLessEqual(self.now, earliest_exit + cfg.focus_poll_interval_sec)
 
     def test_legacy_delay_and_explicit_settle_override(self):
         self.feedback(1, 3, 3, 3)
