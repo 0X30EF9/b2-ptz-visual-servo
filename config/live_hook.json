@@ -25,7 +25,7 @@
   "focus_min_wait_sec": 0.7,
   "focus_no_sweep_exit_sec": 1.2,
   "focus_max_wait_sec": 2.8,
-  "focus_poll_interval_sec": 0.15,
+  "focus_poll_interval_sec": 0.07,
   "focus_max_grab_errors": 2,
   "focus_stable_frames": 2,
   "focus_sharpness_rel_tol": 0.08,

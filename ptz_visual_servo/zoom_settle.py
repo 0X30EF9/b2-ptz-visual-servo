@@ -26,7 +26,7 @@ class ZoomSettleConfig:
     focus_min_wait_sec: float = 0.7
     focus_no_sweep_exit_sec: float = 1.2
     focus_max_wait_sec: float = 2.8
-    focus_poll_interval_sec: float = 0.15
+    focus_poll_interval_sec: float = 0.07
     focus_stable_frames: int = 2
     focus_sharpness_rel_tol: float = 0.08
     focus_activity_rel_threshold: float = 0.15
