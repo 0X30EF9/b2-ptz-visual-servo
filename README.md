@@ -6,6 +6,12 @@
 - **标准 ROS2 话题优先（零专有 `.msg/.srv` 依赖）**：默认仅使用 ROS2 内置消息（`sensor_msgs`、`nav_msgs`、`geometry_msgs`、`std_msgs`），不依赖 `cv_bridge`（纯 NumPy 解码，规避 NumPy 2.x ABI 冲突），可即插即用接入任意 ROS2 机器人与云台。
 - **插件化混搭架构**：`PoseProvider` / `ImageProvider` / `PtzActuator` 三层完全解耦，所有厂商 SDK（如海康、宇树 WebSocket、OpenCV RTSP/USB）按需懒加载，可自由混搭。
 
+### 真机与现场实拍效果
+
+| 四足巡检现场：超声波流量计开环 vs 视觉伺服（`4/4 aligned`，`4.1–24.5 px`） | 跨形态泛化：6 轴协作臂球腕 `(J4, J5)` 零改核 RGB IBVS（`3/3`，`2.3–3.4 px`） |
+| :---: | :---: |
+| <img src="captures/field_20261214/field_flowmeter_before_after.jpg" alt="四足巡检现场超声波流量计开环 vs 视觉伺服实拍对比" width="520" /> | <img src="captures/carm_a3_ibvs/comparison_carm_a3_ibvs.jpg" alt="CVTE CARM A3 球腕虚拟云台跨形态视觉伺服对比" width="310" /> |
+
 ---
 
 ## 现场巡检可靠性配置（2026-12-14 数据迭代）
