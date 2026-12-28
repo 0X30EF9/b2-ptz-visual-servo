@@ -108,6 +108,7 @@ python scripts/summarize_live_runs.py --jsonl captures/live_runs/summary.jsonl -
 | `config/ros_generic.json`（默认） | 任意标准 ROS2 位置型云台与相机 | `ros_topic (Odometry)` / `ros_topic (CompressedImage)` / `ros_topic (JointState)` |
 | `config/ros_twist_vel.json` | 仅支持 `cmd_vel` 速度控制的云台（ONVIF/舵机） | `ros_topic (PoseStamped)` / `ros_topic (Image)` / `ros_topic (Twist)` |
 | `config/unitree_b2_hikmicro.json` | Unitree B2 + 海康云台实机调试验证 | `unitree_ws` / `hikmicro_ros` / `hikmicro_ros`（支持原生 `point_to_image`） |
+| `config/carm_a3_aurora930.json` | 6 轴协作机械臂（CVTE CARM A3 球腕 J4/J5）+ Aurora 930 跨形态验证 | `static` / `rosbridge_compressed` / `carm_wrist` |
 
 > 此外：`pose.backend` 还支持 `static`（无 SLAM 固定机位纯视觉伺服）；`image.backend` 支持 `opencv`（直连 RTSP URL 或 USB 摄像头，零 ROS2 图像节点依赖）；`servo.detector` 支持 `sift` / `akaze` / `orb`。
 
@@ -216,7 +217,19 @@ ROS 模板请求在结果顶层返回下表字段。Python 接口及命令行抓
 
 ---
 
-## 六、可选 Docker 开发环境（`ros2-dev-workflow`）
+## 六、跨平台真机泛化验证（6 轴协作机械臂 CVTE CARM A3 + Aurora 930，2026-12-28）
+
+为验证框架在四足云台之外的硬件无关性，新增 [`ptz_visual_servo/adapters/carm_arm_ptz.py`](ptz_visual_servo/adapters/carm_arm_ptz.py) 与 [`config/carm_a3_aurora930.json`](config/carm_a3_aurora930.json)，将 6 轴机械臂正交球腕 `(J4, J5)`（实测跨轴像素串扰 `< 1.5%`）抽象为 2-DoF 虚拟云台，通过 ROSBridge 接入腕部 Aurora 930 RGB（`640×400`，`1.0x` 定焦）。在**零修改核心伺服引擎、零深度输入、且未补偿 ~102 mm 腕部力臂焦距偏差**的前提下，3 组跨象限扰动实测结果如下（详见 [`docs/carm_a3_cross_platform_validation.md`](docs/carm_a3_cross_platform_validation.md) 与 [`captures/carm_a3_ibvs/comparison_carm_a3_ibvs.jpg`](captures/carm_a3_ibvs/comparison_carm_a3_ibvs.jpg)）：
+
+| 实机扰动场景 | 注入角度偏差 `(pan, tilt)` | A. 开环误差 (SIFT 内点) | B. `angle_ibvs` 最终误差 (SIFT 内点) | 误差降幅 | 伺服步数 | 判定结果 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Scene 1（中等偏差）** | `(+8.0°, +6.0°)` | `90.9 px` (`251`) | **`3.4 px`** (`370`) | **`-96.3%`** | `2` | `aligned` |
+| **Scene 2（反象限 / 跨 0° 环绕）** | `(-10.0°, -7.0°)` | `122.3 px` (`189`) | **`2.3 px`** (`375`) | **`-98.1%`** | `2` | `aligned` |
+| **Scene 3（大偏差非对称）** | `(+13.0°, -8.0°)` | `156.7 px` (`162`) | **`3.3 px`** (`382`) | **`-97.9%`** | `2` | `aligned` |
+
+---
+
+## 七、可选 Docker 开发环境（`ros2-dev-workflow`）
 
 内置 ROS 2 Jazzy（`rclpy` / `tf2_ros` / CycloneDDS）+ OpenCV + NumPy + `websockets`，不影响宿主机原生运行：
 

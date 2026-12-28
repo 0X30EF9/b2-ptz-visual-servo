@@ -54,8 +54,8 @@ def build_adapters(cfg: dict, node_name: str = "generic_ptz_visual_servo") -> Ad
 
     Supports arbitrary mix-and-match backends:
     - pose.backend:  `ros_topic` | `unitree_ws` | `static`
-    - image.backend: `ros_topic` | `opencv` | `hikmicro_ros`
-    - ptz.backend:   `ros_topic` | `hikmicro_ros`
+    - image.backend: `ros_topic` | `opencv` | `hikmicro_ros` | `rosbridge_compressed`
+    - ptz.backend:   `ros_topic` | `hikmicro_ros` | `carm_wrist`
     """
     pose_cfg = cfg.get("pose", {})
     image_cfg = cfg.get("image", {})
@@ -99,6 +99,10 @@ def build_adapters(cfg: dict, node_name: str = "generic_ptz_visual_servo") -> Ad
 
         hik_actuator = HikmicroRosPtzActuator(ptz_cfg, node_name=f"{node_name}_hik")
         ptz_actuator = hik_actuator
+    elif ptz_backend == "carm_wrist":
+        from .carm_arm_ptz import CarmWristPtzActuator
+
+        ptz_actuator = CarmWristPtzActuator(ptz_cfg)
     else:
         raise ValueError(f"Unsupported ptz.backend: {ptz_backend}")
 
@@ -117,6 +121,14 @@ def build_adapters(cfg: dict, node_name: str = "generic_ptz_visual_servo") -> Ad
         from .hikmicro_ros import HikmicroRosImageProvider
 
         image_provider = HikmicroRosImageProvider(image_cfg, shared_actuator=hik_actuator)
+    elif image_backend == "rosbridge_compressed":
+        from .carm_arm_ptz import RosbridgeCompressedImageProvider
+
+        image_provider = RosbridgeCompressedImageProvider(
+            url=str(image_cfg.get("url", "ws://127.0.0.1:9091")),
+            topic=str(image_cfg.get("topic", "/camera/color/compressed")),
+            connect_timeout_sec=float(image_cfg.get("connect_timeout_sec", 5.0)),
+        )
     else:
         raise ValueError(f"Unsupported image.backend: {image_backend}")
 
