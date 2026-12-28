@@ -213,13 +213,17 @@ ROS 模板请求在结果顶层返回下表字段。Python 接口及命令行抓
 | 预算饥饿 / 指纹串台 / 护栏触发 | `3` / `2` / `1` | **`0` / `0` / `0`** | 三类异常全部清零 |
 | 单点总耗时（中位 / P90） | `12.87 s` / `16.44 s` | **`8.17 s` / `11.87 s`** | 中位耗时 **-36.5%** |
 
-在 17:27 同步新版配置（`max_iters_final=3`、`max_hook_budget_sec=14.0`）后的 17:43 实拍核验中，4 组蓝色表壳数字仪表（超声波流量计 `FIQ`/`FIQT`）**4/4 全部达标 `aligned`**，残差收敛至 **`4.1 ~ 24.5 px`**（12-10 开环时其中 3 组曾出现 LCD 出框或几乎脱靶）。
+在 17:27 同步新版配置（`max_iters_final=3`、`max_hook_budget_sec=14.0`）后的 17:43 实拍核验中，4 组蓝色表壳数字仪表（超声波流量计 `FIQ`/`FIQT`）**4/4 全部达标 `aligned`**，残差收敛至 **`4.1 ~ 24.5 px`**（12-10 开环时其中 3 组曾出现 LCD 出框或几乎脱靶）：
+
+![四足巡检现场超声波流量计开环 vs 视觉伺服实拍对比](captures/field_20261214/field_flowmeter_before_after.jpg)
 
 ---
 
 ## 六、跨平台真机泛化验证（6 轴协作机械臂 CVTE CARM A3 + Aurora 930，2026-12-28）
 
-为验证框架在四足云台之外的硬件无关性，新增 [`ptz_visual_servo/adapters/carm_arm_ptz.py`](ptz_visual_servo/adapters/carm_arm_ptz.py) 与 [`config/carm_a3_aurora930.json`](config/carm_a3_aurora930.json)，将 6 轴机械臂正交球腕 `(J4, J5)`（实测跨轴像素串扰 `< 1.5%`）抽象为 2-DoF 虚拟云台，通过 ROSBridge 接入腕部 Aurora 930 RGB（`640×400`，`1.0x` 定焦）。在**零修改核心伺服引擎、零深度输入、且未补偿 ~102 mm 腕部力臂焦距偏差**的前提下，3 组跨象限扰动实测结果如下（详见 [`docs/carm_a3_cross_platform_validation.md`](docs/carm_a3_cross_platform_validation.md) 与 [`captures/carm_a3_ibvs/comparison_carm_a3_ibvs.jpg`](captures/carm_a3_ibvs/comparison_carm_a3_ibvs.jpg)）：
+为验证框架在四足云台之外的硬件无关性，新增 [`ptz_visual_servo/adapters/carm_arm_ptz.py`](ptz_visual_servo/adapters/carm_arm_ptz.py) 与 [`config/carm_a3_aurora930.json`](config/carm_a3_aurora930.json)，将 6 轴机械臂正交球腕 `(J4, J5)`（实测跨轴像素串扰 `< 1.5%`）抽象为 2-DoF 虚拟云台，通过 ROSBridge 接入腕部 Aurora 930 RGB（`640×400`，`1.0x` 定焦）。在**零修改核心伺服引擎、零深度输入、且未补偿 ~102 mm 腕部力臂焦距偏差**的前提下，3 组跨象限扰动实测结果如下（详见 [`docs/carm_a3_cross_platform_validation.md`](docs/carm_a3_cross_platform_validation.md)）：
+
+![CVTE CARM A3 球腕虚拟云台跨形态视觉伺服对比](captures/carm_a3_ibvs/comparison_carm_a3_ibvs.jpg)
 
 | 实机扰动场景 | 注入角度偏差 `(pan, tilt)` | A. 开环误差 (SIFT 内点) | B. `angle_ibvs` 最终误差 (SIFT 内点) | 误差降幅 | 伺服步数 | 判定结果 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
