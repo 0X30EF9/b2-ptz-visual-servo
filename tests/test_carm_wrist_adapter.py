@@ -70,6 +70,24 @@ class TestCarmWristPtzActuator(unittest.TestCase):
         self.assertAlmostEqual(st.pan, 15.0, places=3)
         self.assertAlmostEqual(st.tilt, -12.0, places=3)
 
+    def test_rosbridge_image_provider_fails_fast_on_disconnect(self) -> None:
+        import threading
+        from ptz_visual_servo.adapters.carm_arm_ptz import RosbridgeCompressedImageProvider
+
+        prov = object.__new__(RosbridgeCompressedImageProvider)
+        prov.url = "ws://127.0.0.1:9091"
+        prov.topic = "/camera/color/compressed"
+        prov._lock = threading.Lock()
+        prov._latest = None
+        prov._seq = 0
+        prov._connected = threading.Event()
+        prov._closed = threading.Event()
+        prov._last_error = None
+        prov._on_close(None, 1006, "abnormal closure")
+        with self.assertRaises(RuntimeError) as ctx:
+            prov.grab_bgr_image(timeout_sec=5.0)
+        self.assertIn("disconnected", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

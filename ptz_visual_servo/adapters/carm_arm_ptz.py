@@ -138,16 +138,35 @@ class RosbridgeCompressedImageProvider(ImageProvider):
         self._latest: Optional[np.ndarray] = None
         self._seq = 0
         self._connected = threading.Event()
+        self._closed = threading.Event()
+        self._last_error: Optional[str] = None
         self._ws = websocket.WebSocketApp(
             self.url,
             on_open=self._on_open,
             on_message=self._on_message,
+            on_error=self._on_error,
+            on_close=self._on_close,
         )
         self._thread = threading.Thread(target=self._ws.run_forever, daemon=True)
         self._thread.start()
         if not self._connected.wait(timeout=float(connect_timeout_sec)):
+            err = self._last_error
             self.close()
-            raise RuntimeError(f"Timed out connecting to ROSBridge at {self.url}")
+            detail = f" ({err})" if err else ""
+            raise RuntimeError(f"Timed out connecting to ROSBridge at {self.url}{detail}")
+
+    def _on_error(self, ws, error) -> None:
+        _ = ws
+        with self._lock:
+            self._last_error = str(error)
+        self._closed.set()
+
+    def _on_close(self, ws, close_status_code=None, close_msg=None) -> None:
+        _ = ws
+        with self._lock:
+            if self._last_error is None:
+                self._last_error = f"closed ({close_status_code}: {close_msg})"
+        self._closed.set()
 
     def _on_open(self, ws) -> None:
         ws.send(
@@ -187,6 +206,11 @@ class RosbridgeCompressedImageProvider(ImageProvider):
             with self._lock:
                 if self._seq > start_seq and self._latest is not None:
                     return self._latest.copy()
+                err = self._last_error
+            if self._closed.is_set():
+                raise RuntimeError(
+                    f"ROSBridge disconnected on {self.topic} ({self.url}): {err or 'connection closed'}"
+                )
             time.sleep(0.02)
         raise RuntimeError(
             f"Timed out waiting for fresh CompressedImage on {self.topic} ({self.url})"
