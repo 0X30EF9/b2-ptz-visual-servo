@@ -246,7 +246,7 @@ class VisualLocalizer:
         # A broad correlation peak can have high-scoring shoulders. Compare
         # separate local maxima, excluding the immediate localization tolerance.
         px, py = max_loc
-        radius = max(2, min(8, int(round(0.04 * min(ph, pw)))))
+        radius = max(2, min(28, int(round(0.08 * min(ph, pw)))))
         res[res < cv2.dilate(res, np.ones((3, 3), np.uint8))] = -1.0
         res[max(0, py - radius) : py + radius + 1, max(0, px - radius) : px + radius + 1] = -1.0
         second_val = float(res.max())

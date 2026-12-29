@@ -37,7 +37,9 @@ class TestZoomArrival(unittest.TestCase):
         })
         self.assertEqual(cfg, ZoomSettleConfig(zoom_tolerance=0.2, focus_settle_mode="off"))
         self.assertEqual(cfg.focus_min_peak_ratio, 0.25)
-        self.assertEqual(cfg.focus_poll_interval_sec, 0.07)
+        self.assertEqual(cfg.focus_poll_interval_sec, 0.02)
+        self.assertEqual(cfg.focus_sharpness_rel_tol, 0.10)
+        self.assertEqual(cfg.focus_frame_diff_max, 5.0)
         self.assertEqual(cfg.focus_max_grab_errors, 2)
         for key, value in (("focus_settle_mode", "unknown"), ("focus_max_wait_sec", float("inf")),
                            ("zoom_stable_polls", 0), ("focus_stable_frames", 0.5)):
@@ -145,14 +147,14 @@ class TestFocusSettle(unittest.TestCase):
             (1.30, 1.86, [1241, 1640, 1232, 1377], [26.8, 3.0, 1.45, 1.09]),
             (2.08, 2.82, [3601, 5461, 7489, 8985, 8140], [3.7, 2.95, 3.35, 4.32, 3.01]),
             (3.01, 3.58, [7786, 7816, 7815, 7924], [2.52, 1.97, 2.08, 1.92]),
-        ], 3.20, 7816)
+        ], 3.01, 7786)
 
     def test_hikmicro_3x_to_6x_accepts_plateau_after_5845_spike(self):
         self.check_curve(0.94, [
             (1.14, 2.65, [1595, 1959, 2224, 1560, 292, 325, 559, 5845, 1815],
              [11.75, 1.73, 1.27, 2.64, 6.07, 1.05, 2.25, 9.03, 8.44]),
             (2.83, 3.55, [1973, 1992, 1990, 1987, 2017], [1.32, 1.16, 1.15, 1.17, 1.23]),
-        ], 3.19, 1990)
+        ], 3.01, 1992)
 
     def test_hikmicro_6x_to_10x_waits_through_valley(self):
         self.check_curve(0.81, [
@@ -169,7 +171,7 @@ class TestFocusSettle(unittest.TestCase):
 
     def test_frame_motion_alone_marks_activity_and_interrupts_stability(self):
         self.check_curve(0, [
-            (0.2, 1.4, [990, 991, 992, 993, 994, 995, 996], [0, 5, 5, 5, 5, 1, 1]),
+            (0.2, 1.4, [990, 991, 992, 993, 994, 995, 996], [0, 6, 6, 6, 6, 1, 1]),
         ], 1.4, 996)
 
     def test_no_sweep_waits_for_stable_textured_image(self):
@@ -178,7 +180,7 @@ class TestFocusSettle(unittest.TestCase):
         frame[:, 40:] = 255
         result = wait_for_focus_settle(lambda timeout: frame, clock=clock, sleep=clock.sleep)
         self.assertEqual(result.reason, "stable_no_sweep")
-        self.assertAlmostEqual(result.elapsed_sec, 1.26)  # First 70 ms poll after 1.2 s.
+        self.assertAlmostEqual(result.elapsed_sec, 1.20)  # First 20 ms poll at or after 1.2 s.
         self.assertGreater(result.sharpness, 0)
         self.assertIs(result.frame, frame)
 
@@ -205,7 +207,7 @@ class TestFocusSettle(unittest.TestCase):
         self.assertEqual(result.reason, "af_converged")
         self.assertIs(result.frame, settled)
         self.assertEqual(result.frames_checked, 5)
-        self.assertAlmostEqual(result.elapsed_sec, 5 * 0.07)
+        self.assertAlmostEqual(result.elapsed_sec, 4 * 0.02 + 0.15)
 
     def test_successful_grab_resets_consecutive_error_count(self):
         clock = Clock()
@@ -217,7 +219,30 @@ class TestFocusSettle(unittest.TestCase):
         )
         self.assertEqual(result.reason, "stable_no_sweep")
         self.assertEqual(result.frames_checked, 3)
-        self.assertAlmostEqual(result.elapsed_sec, 4 * 0.07)
+        self.assertAlmostEqual(result.elapsed_sec, 2 * 0.15 + 2 * 0.02)
+
+    def test_transient_grab_error_retry_backoff_uses_at_least_150ms(self):
+        frame = np.zeros((20, 20), dtype=np.uint8)
+        for poll_interval, expected_backoff in ((0.02, 0.15), (0.25, 0.25)):
+            with self.subTest(poll_interval=poll_interval):
+                clock = Clock()
+                sleeps = []
+
+                def record_sleep(seconds):
+                    sleeps.append(seconds)
+                    clock.sleep(seconds)
+
+                grab = Mock(side_effect=[TimeoutError(), frame, frame, frame])
+                cfg = ZoomSettleConfig(
+                    focus_poll_interval_sec=poll_interval,
+                    focus_no_sweep_exit_sec=0,
+                )
+                result = wait_for_focus_settle(
+                    grab, cfg=cfg, clock=clock, sleep=record_sleep,
+                    sharpness_fn=lambda img: (2000.0, img),
+                )
+                self.assertEqual(result.reason, "stable_no_sweep")
+                np.testing.assert_allclose(sleeps, [expected_backoff, poll_interval, poll_interval])
 
     def test_consecutive_grab_errors_fall_back_at_configured_limit(self):
         for limit in (1, 3):
@@ -229,13 +254,16 @@ class TestFocusSettle(unittest.TestCase):
                 self.assertEqual(grab.call_count, limit)
                 self.assertEqual(result.reason, "grab_error_fallback")
                 self.assertEqual(result.frames_checked, 0)
-                self.assertAlmostEqual(result.elapsed_sec, (limit - 1) * cfg.focus_poll_interval_sec + 1.8)
+                self.assertAlmostEqual(
+                    result.elapsed_sec,
+                    (limit - 1) * max(cfg.focus_poll_interval_sec, 0.15) + 1.8,
+                )
 
     def test_grab_error_fallback_respects_remaining_time(self):
         clock = Clock(7)
         grab = Mock(side_effect=TimeoutError("snapshot failed"))
         result = wait_for_focus_settle(grab, deadline=7.25, clock=clock, sleep=clock.sleep)
-        np.testing.assert_allclose([call.args[0] for call in grab.call_args_list], [0.25, 0.18])
+        np.testing.assert_allclose([call.args[0] for call in grab.call_args_list], [0.25, 0.10])
         self.assertEqual(result.reason, "grab_error_fallback")
         self.assertIsNone(result.frame)
         self.assertAlmostEqual(result.elapsed_sec, 0.25)
@@ -252,19 +280,19 @@ class TestFocusSettle(unittest.TestCase):
         clock = Clock()
         frames = [np.full((20, 20, 3), i, dtype=np.uint8) for i in range(3)]
         grab = Mock(side_effect=frames)
-        result = wait_for_focus_settle(grab, deadline=0.19, clock=clock, sleep=clock.sleep)
+        result = wait_for_focus_settle(grab, deadline=0.05, clock=clock, sleep=clock.sleep)
         self.assertEqual(result.reason, "timeout_cap")
         self.assertEqual(result.frames_checked, 3)
         self.assertIs(result.frame, frames[-1])
-        self.assertAlmostEqual(clock(), 0.19)
-        np.testing.assert_allclose([call.args[0] for call in grab.call_args_list], [0.19, 0.12, 0.05])
+        self.assertAlmostEqual(clock(), 0.05)
+        np.testing.assert_allclose([call.args[0] for call in grab.call_args_list], [0.05, 0.03, 0.01])
 
     def test_sample_completing_at_deadline_cannot_claim_focus_lock(self):
         clock = Clock()
         frame = np.zeros((20, 20), dtype=np.uint8)
 
         def grab(timeout_sec):
-            if clock() >= 0.14:
+            if clock() >= 0.04:
                 clock.sleep(timeout_sec)
             return frame
 

@@ -25,13 +25,13 @@
   "focus_min_wait_sec": 0.7,
   "focus_no_sweep_exit_sec": 1.2,
   "focus_max_wait_sec": 2.8,
-  "focus_poll_interval_sec": 0.07,
+  "focus_poll_interval_sec": 0.02,
   "focus_max_grab_errors": 2,
   "focus_stable_frames": 2,
-  "focus_sharpness_rel_tol": 0.08,
+  "focus_sharpness_rel_tol": 0.10,
   "focus_activity_rel_threshold": 0.15,
   "focus_activity_diff_threshold": 3.5,
-  "focus_frame_diff_max": 4.0,
+  "focus_frame_diff_max": 5.0,
   "focus_min_peak_ratio": 0.25,
   "max_hook_budget_sec": 14.0,
   "min_servo_budget_sec": 6.0,
@@ -51,5 +51,9 @@
   "attitude_mode": "yaw_only",
   "roll_pitch_gain": 0.0,
   "revert_on_regression": true,
-  "regression_margin_px": 15.0
+  "regression_margin_px": 15.0,
+  "template_refresh_on_sharp_align": true,
+  "template_refresh_sharpness_ratio": 2.0,
+  "template_refresh_max_err_px": 25.0,
+  "template_refresh_min_sharpness": 500.0
 }

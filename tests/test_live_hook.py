@@ -105,20 +105,21 @@ class TestLiveInspectionHook(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "captures/live_runs/summary.jsonl").read_text().splitlines()[-1]), hook.record)
         return hook.record
 
-    def known(self, zooms=(5.5,)):
+    def known(self, zooms=(5.5,), *, note="", frame=None):
         directory = self.root / "captures/spec"
         directory.mkdir(parents=True, exist_ok=True)
         stages = []
+        ref_frame = self.frame if frame is None else frame
         for idx, zoom in enumerate(zooms):
             filename = f"ref{idx}.jpg"
-            cv2.imwrite(str(directory / filename), self.frame)
+            cv2.imwrite(str(directory / filename), ref_frame)
             stages.append({"zoom": zoom, "zoom_cmd": zoom, "image_file": filename, "ref_point_px": [160, 90]})
         spec = {"ref_slam_pose": NavTargetPose(0, 0, 0, 0).to_slam_pose().to_dict(),
                 "ref_ptz": {"pan": self.command["pan"], "tilt": self.command["tilt"]}, "stages": stages}
         (directory / "target_spec.json").write_text(json.dumps(spec), encoding="utf-8")
         query = PointFingerprint(0, 0, 0, self.command["pan"], self.command["tilt"], self.command["zoom"])
         reg = PointFingerprintRegistry(self.root / "captures/live_point_registry.json")
-        reg.register(RegistryEntry("known", str(directory), query))
+        reg.register(RegistryEntry("known", str(directory), query, note))
         return directory
 
     def matches(self, *errors):
@@ -817,6 +818,141 @@ class TestLiveInspectionHook(unittest.TestCase):
         self.assertFalse((self.root / "captures/live_point_registry.json").exists())
         spec = next((self.root / "captures/live_specs").glob("*/target_spec.json"))
         self.assertIsNotNone(cv2.imread(str(spec.parent / json.loads(spec.read_text())["stages"][0]["image_file"])))
+
+    def test_template_refresh_atomically_updates_blurry_autolearned_multistage_template(self):
+        blurry = cv2.GaussianBlur(self.frame, (21, 21), 6.0)
+        directory = self.known((2.0, 5.5), note="auto-learned nav_dist=0.020m yaw_err=+0.10deg", frame=blurry)
+        orig_spec = json.loads((directory / "target_spec.json").read_text(encoding="utf-8"))
+        orig_stage0_bytes = (directory / orig_spec["stages"][0]["image_file"]).read_bytes()
+
+        self.matches(20, 15)
+        record = self.invoke()
+        self.assertEqual(record["outcome"], "aligned")
+        self.assertTrue(record["template_refreshed"])
+        ref_sharp, cur_sharp = record["template_refresh_sharpness"]
+        self.assertGreaterEqual(cur_sharp, max(500.0, ref_sharp * 2.0))
+
+        new_spec = json.loads((directory / "target_spec.json").read_text(encoding="utf-8"))
+        self.assertEqual(new_spec["refreshed_at"], record["timestamp"])
+        self.assertEqual(new_spec["refreshed_sharpness"], [ref_sharp, cur_sharp])
+        self.assertEqual(new_spec["ref_slam_pose"], orig_spec["ref_slam_pose"])
+        self.assertEqual(new_spec["ref_ptz"], orig_spec["ref_ptz"])
+        self.assertEqual(len(new_spec["stages"]), 2)
+        s0, s1 = new_spec["stages"]
+        self.assertEqual((s0["zoom"], s0["zoom_cmd"]), (2.0, 2.0))
+        self.assertEqual((s1["zoom"], s1["zoom_cmd"]), (5.5, 5.5))
+        self.assertTrue(s0["image_file"].startswith("refs-") and "/" in s0["image_file"])
+        self.assertTrue(s1["image_file"].startswith("refs-") and "/" in s1["image_file"])
+        self.assertEqual((directory / s0["image_file"]).read_bytes(), orig_stage0_bytes)
+        self.assertEqual((s1["image_width"], s1["image_height"]), (320, 180))
+        self.assertEqual(s1["ref_point_px"], [160.0, 90.0])
+        refreshed_img = cv2.imread(str(directory / s1["image_file"]))
+        self.assertIsNotNone(refreshed_img)
+        new_sharp, _ = live.compute_roi_sharpness(refreshed_img)
+        self.assertGreaterEqual(new_sharp, 500.0)
+
+        # Subsequent run loads the new generation cleanly and does not re-refresh.
+        self.matches(10, 10)
+        next_record = self.invoke()
+        self.assertEqual(next_record["outcome"], "aligned")
+        self.assertNotIn("template_refreshed", next_record)
+
+    def test_template_refresh_never_overwrites_manual_template(self):
+        blurry = cv2.GaussianBlur(self.frame, (21, 21), 6.0)
+        for note in ("", "manual teaching", "operator-verified"):
+            with self.subTest(note=note):
+                directory = self.known((5.5,), note=note, frame=blurry)
+                self.matches(10)
+                record = self.invoke()
+                self.assertEqual(record["outcome"], "aligned")
+                self.assertNotIn("template_refreshed", record)
+                spec = json.loads((directory / "target_spec.json").read_text(encoding="utf-8"))
+                self.assertNotIn("refreshed_at", spec)
+                self.assertEqual(spec["stages"][0]["image_file"], "ref0.jpg")
+
+    def test_template_refresh_respects_error_sharpness_focus_and_config_gates(self):
+        blurry = cv2.GaussianBlur(self.frame, (21, 21), 6.0)
+        note = "auto-learned nav_dist=0.010m yaw_err=+0.00deg"
+
+        with self.subTest("err_px_above_threshold"):
+            directory = self.known((5.5,), note=note, frame=blurry)
+            self.matches(30)  # Aligned (<= 35) but > template_refresh_max_err_px (25).
+            record = self.invoke()
+            self.assertEqual(record["outcome"], "aligned")
+            self.assertNotIn("template_refreshed", record)
+            self.assertEqual(json.loads((directory / "target_spec.json").read_text())["stages"][0]["image_file"], "ref0.jpg")
+
+        with self.subTest("insufficient_sharpness_gain"):
+            directory = self.known((5.5,), note=note, frame=self.frame)
+            self.matches(10)
+            record = self.invoke()
+            self.assertEqual(record["outcome"], "aligned")
+            self.assertNotIn("template_refreshed", record)
+
+        with self.subTest("below_min_sharpness"):
+            flat = np.full((180, 320, 3), 120, dtype=np.uint8)
+            dim_noise = np.clip(flat.astype(np.int16) + np.random.default_rng(7).integers(-2, 3, flat.shape), 0, 255).astype(np.uint8)
+            directory = self.known((5.5,), note=note, frame=flat)
+            orig_frame = self.frame
+            self.frame = dim_noise
+            try:
+                self.matches(10)
+                record = self.invoke()
+            finally:
+                self.frame = orig_frame
+            self.assertEqual(record["outcome"], "aligned")
+            self.assertNotIn("template_refreshed", record)
+
+        with self.subTest("config_disabled"):
+            directory = self.known((5.5,), note=note, frame=blurry)
+            self.write_config(template_refresh_on_sharp_align=False)
+            self.matches(10)
+            record = self.invoke()
+            self.assertNotIn("template_refreshed", record)
+            self.write_config(template_refresh_on_sharp_align=True)
+
+        with self.subTest("disk_guard_save_false"):
+            directory = self.known((5.5,), note=note, frame=blurry)
+            self.matches(10)
+            with patch.object(live, "_has_disk_budget", return_value=False):
+                record = self.invoke()
+            self.assertEqual(record["outcome"], "aligned")
+            self.assertNotIn("template_refreshed", record)
+            self.assertEqual(json.loads((directory / "target_spec.json").read_text())["stages"][0]["image_file"], "ref0.jpg")
+
+        with self.subTest("grab_error_fallback"):
+            self.pos["zoom"] = 1.0
+            directory = self.known((5.5,), note=note, frame=blurry)
+            self.use_precise_move(image_source="auto", snapshot_url="http://camera.invalid/picture")
+            snapshot = Mock(side_effect=TimeoutError)
+            self.matches(10)
+            with self.assertLogs(live._logger, "WARNING"):
+                record = self.invoke(move_ptz=None, grab_http_snapshot=snapshot)
+            self.assertEqual(record["focus_reason"], "grab_error_fallback")
+            self.assertEqual(record["outcome"], "aligned")
+            self.assertNotIn("template_refreshed", record)
+            self.assertEqual(json.loads((directory / "target_spec.json").read_text())["stages"][0]["image_file"], "ref0.jpg")
+
+    def test_template_refresh_oserror_is_non_fatal(self):
+        blurry = cv2.GaussianBlur(self.frame, (21, 21), 6.0)
+        directory = self.known((5.5,), note="auto-learned nav_dist=0.010m yaw_err=+0.00deg", frame=blurry)
+        real_write = live.write_image
+
+        def fail_refresh_write(path, image, params=None):
+            if "refs-" in str(path):
+                raise OSError("simulated disk error")
+            return real_write(path, image, params)
+
+        self.matches(10)
+        with patch.object(live, "write_image", side_effect=fail_refresh_write), \
+                self.assertLogs(live._logger, "WARNING") as logs:
+            record = self.invoke()
+        self.assertEqual(record["outcome"], "aligned")
+        self.assertNotIn("template_refreshed", record)
+        self.assertTrue(any("Template auto-refresh failed" in msg for msg in logs.output))
+        spec = json.loads((directory / "target_spec.json").read_text(encoding="utf-8"))
+        self.assertEqual(spec["stages"][0]["image_file"], "ref0.jpg")
+        self.assertIsNotNone(cv2.imread(str(directory / "ref0.jpg")))
 
 
 class TestLiveHardwareBoundaries(unittest.TestCase):

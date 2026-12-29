@@ -45,6 +45,7 @@ from .vision import VisualLocalizer, draw_annotated_frame, make_comparison_grid
 from .zoom_settle import (
     FocusSettleResult,
     ZoomSettleConfig,
+    compute_roi_sharpness,
     wait_for_focus_settle,
     wait_for_zoom_arrival,
     zoom_has_changed,
@@ -695,6 +696,10 @@ class LiveInspectionHook:
                       after_err_px=round(after, 1) if after is not None else None,
                       final_match_ok=last_match.ok, final_match_reason=last_match.reason,
                       final_ptz=final_pos, trace=trace)
+        self._maybe_refresh_template(
+            entry, spec_dir, spec, stages, refs, last_img,
+            outcome, after, guardrail, regression, save, record,
+        )
         if save:
             self._save(out / "02_after_visual_servo.jpg", last_img)
             if before_img is not None:
@@ -703,6 +708,59 @@ class LiveInspectionHook:
                     ("after", draw_annotated_frame(last_img, "Visual servo", outcome, match=last_match)),
                 ], cols=2, panel_width=960)
                 self._save(out / "compare_before_after.jpg", grid)
+
+    def _maybe_refresh_template(
+        self, entry, spec_dir, spec, stages, refs, last_img,
+        outcome, after, guardrail, regression, save, record,
+    ):
+        if not (
+            bool(self.cfg.get("template_refresh_on_sharp_align", True))
+            and save
+            and outcome == "aligned"
+            and after is not None
+            and after <= float(self.cfg.get("template_refresh_max_err_px", 25.0))
+            and not guardrail
+            and not regression
+            and str(entry.note or "").startswith("auto-learned")
+            and self._focus_reason != "grab_error_fallback"
+            and last_img is not None
+        ):
+            return
+        try:
+            ref_sharp, _ = compute_roi_sharpness(refs[-1])
+            cur_sharp, _ = compute_roi_sharpness(last_img)
+            min_sharp = float(self.cfg.get("template_refresh_min_sharpness", 500.0))
+            sharp_ratio = float(self.cfg.get("template_refresh_sharpness_ratio", 2.0))
+            if cur_sharp < max(min_sharp, ref_sharp * sharp_ratio):
+                return
+            sharp_pair = [round(ref_sharp, 1), round(cur_sharp, 1)]
+            updated_spec = dict(spec)
+            updated_stages = []
+            with template_generation(spec_dir) as (images, manifest):
+                for idx, stage in enumerate(stages):
+                    stage_copy = dict(stage)
+                    if idx < len(stages) - 1:
+                        suffix = Path(stage["image_file"]).suffix or ".jpg"
+                        filename = f"{idx:02d}_ref{suffix}"
+                        shutil.copy2(spec_dir / stage["image_file"], images / filename)
+                        stage_copy["image_file"] = (Path(images.name) / filename).as_posix()
+                    else:
+                        filename = f"{idx:02d}_ref.jpg"
+                        write_image(images / filename, last_img)
+                        h, w = last_img.shape[:2]
+                        stage_copy["image_file"] = (Path(images.name) / filename).as_posix()
+                        stage_copy["image_width"] = w
+                        stage_copy["image_height"] = h
+                        stage_copy["ref_point_px"] = [w / 2, h / 2]
+                    updated_stages.append(stage_copy)
+                updated_spec["stages"] = updated_stages
+                updated_spec["refreshed_at"] = record["timestamp"]
+                updated_spec["refreshed_sharpness"] = sharp_pair
+                manifest.write_text(json.dumps(updated_spec, indent=2, ensure_ascii=False), encoding="utf-8")
+            record["template_refreshed"] = True
+            record["template_refresh_sharpness"] = sharp_pair
+        except Exception as exc:
+            _logger.warning("Template auto-refresh failed for %s: %s", entry.point_id, exc)
 
     def _new(self, control, registry, hit, query, pose, nominal, valid, dist, yaw_err, roll, pitch,
              pan, tilt, zoom, set_zoom, servo_min, save, save_before, out, record):

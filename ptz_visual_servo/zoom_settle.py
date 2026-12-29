@@ -26,12 +26,12 @@ class ZoomSettleConfig:
     focus_min_wait_sec: float = 0.7
     focus_no_sweep_exit_sec: float = 1.2
     focus_max_wait_sec: float = 2.8
-    focus_poll_interval_sec: float = 0.07
+    focus_poll_interval_sec: float = 0.02
     focus_stable_frames: int = 2
-    focus_sharpness_rel_tol: float = 0.08
+    focus_sharpness_rel_tol: float = 0.10
     focus_activity_rel_threshold: float = 0.15
     focus_activity_diff_threshold: float = 3.5
-    focus_frame_diff_max: float = 4.0
+    focus_frame_diff_max: float = 5.0
     focus_min_peak_ratio: float = 0.25
     focus_max_grab_errors: int = 2
 
@@ -172,7 +172,7 @@ def wait_for_focus_settle(
             stable_count = 0
             if consecutive_grab_errors >= cfg.focus_max_grab_errors:
                 return fixed_wait("grab_error_fallback", max_end)
-            sleep(min(cfg.focus_poll_interval_sec, max(0.0, max_end - clock())))
+            sleep(min(max(cfg.focus_poll_interval_sec, 0.15), max(0.0, max_end - clock())))
             continue
 
         consecutive_grab_errors = 0
