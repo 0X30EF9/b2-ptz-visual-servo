@@ -30,8 +30,13 @@ class TestLiveRunSummary(unittest.TestCase):
         self.assertEqual(report["time_range"], ["2026-12-10 10:00:00", "2026-12-10 11:00:00"])
         stats = report["visual_servo_stats"]
         self.assertEqual(stats["count"], 6)
+        self.assertEqual(stats["paired_count"], 3)
+        self.assertEqual(stats["unpaired_missing_count"], 3)
         self.assertEqual(stats["improved_count"], 1)
+        self.assertEqual(stats["tied_count"], 0)
         self.assertEqual(stats["regressed_count"], 2)
+        self.assertEqual(stats["paired_initial_err_px_median"], 260)
+        self.assertEqual(stats["paired_after_err_px_median"], 194)
         self.assertEqual(stats["match_failed_count"], 1)
         self.assertEqual(stats["zero_iter_starved_count"], 1)
         self.assertEqual(stats["guardrail_triggered"], 1)
@@ -67,8 +72,31 @@ class TestLiveRunSummary(unittest.TestCase):
         self.assertEqual(stats["after_err_px_median"], 20)
         self.assertEqual(stats["improved_count"], 1)
         self.assertEqual(stats["regressed_count"], 1)
+        self.assertEqual(stats["paired_count"], 2)
+        self.assertEqual(stats["tied_count"], 0)
+        self.assertEqual(stats["unpaired_missing_count"], 2)
+        self.assertEqual(stats["paired_initial_err_px_median"], 276)
+        self.assertEqual(stats["paired_after_err_px_median"], 21)
         self.assertIn("All moves with invalid navigation | 2", markdown(report))
         self.assertIn("visual_servo_stats.invalid_nav_count | 1", markdown(report))
+
+    def test_paired_ties_and_missing_accounting(self):
+        hit = "registry_hit_visual_servo"
+        report = summarize([
+            {"route": hit, "before_err_px": 25.0, "after_err_px": 25.0},
+            {"route": hit, "before_err_px": 80.0, "after_err_px": 15.0},
+            {"route": hit, "before_err_px": 40.0, "after_err_px": None},
+        ])
+        stats = report["visual_servo_stats"]
+        self.assertEqual(stats["paired_count"], 2)
+        self.assertEqual(stats["tied_count"], 1)
+        self.assertEqual(stats["improved_count"], 1)
+        self.assertEqual(stats["regressed_count"], 0)
+        self.assertEqual(stats["unpaired_missing_count"], 1)
+        self.assertEqual(stats["paired_initial_err_px_median"], 52.5)
+        self.assertEqual(stats["paired_after_err_px_median"], 20.0)
+        self.assertIn("visual_servo_stats.paired_count | 2", markdown(report))
+        self.assertIn("visual_servo_stats.tied_count | 1", markdown(report))
 
     def test_initial_error_prefers_before_then_final_zoom_then_any_numeric_sample(self):
         self.assertEqual(initial_err_px({"before_err_px": 0, "trace": [{"px": 120}]}), 0)

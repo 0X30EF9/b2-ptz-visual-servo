@@ -92,7 +92,10 @@ def summarize(rows):
         "visual_servo_stats": {
             "count": len(visual),
             **_nav_counts(visual),
+            "paired_count": len(paired),
+            "unpaired_missing_count": len(visual) - len(paired),
             "improved_count": sum(end < start for start, end in paired),
+            "tied_count": sum(end == start for start, end in paired),
             "regressed_count": sum(end > start for start, end in paired),
             "match_failed_count": sum(not _number(r.get("after_err_px")) or r.get("final_match_ok") is False for r in visual),
             "zero_iter_starved_count": sum(r.get("trace") == [] for r in visual),
@@ -101,6 +104,8 @@ def summarize(rows):
             "before_err_px_median": pct(before, 0.5), "before_err_px_p90": pct(before, 0.9),
             "initial_err_px_median": pct(initial, 0.5), "initial_err_px_p90": pct(initial, 0.9),
             "after_err_px_median": pct(after, 0.5), "after_err_px_p90": pct(after, 0.9),
+            "paired_initial_err_px_median": pct([start for start, _ in paired], 0.5),
+            "paired_after_err_px_median": pct([end for _, end in paired], 0.5),
         },
         "suspected_fp_collisions": {
             "count": len(collisions),
